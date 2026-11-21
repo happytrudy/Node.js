@@ -20,17 +20,23 @@ test("emits shoes XHTTP and TUIC configuration with DNS-01 cert source", () => {
     uuid: "550e8400-e29b-41d4-a716-446655440000",
     tuicPassword: "generated-password",
   });
-  assert.equal(result.config.length, 3);
+  assert.equal(result.config.length, 4);
   assert.equal(result.config[0].type, "acme");
   assert.equal(result.config[0].challenge.provider, "cloudflare");
   assert.equal(result.config[0].challenge.api_token, "dummy-cloudflare-token");
   assert.equal(result.config[1].protocol.type, "tuic");
   assert.equal(result.config[1].address, "[::]:4433");
   assert.equal(result.config[1].quic_settings.certificate_source, "tuic-acme");
-  assert.equal(result.config[2].protocol.type, "xhttp");
-  assert.equal(result.config[2].protocol.protocol.type, "vless");
-  assert.equal(result.config[2].protocol.path, "/550e8400-e29b-41d4-a716-446655440000-xhttp");
-  assert.equal(result.config[2].address, "127.0.0.1:8001");
+  assert.deepEqual(result.config[2].global_settings.lantern, {
+    listen: "0.0.0.0:8443",
+    public_host: "tuic.example.com",
+    certificate_source: "tuic-acme",
+    state_dir: "/srv/argo/.tmp/lantern",
+  });
+  assert.equal(result.config[3].protocol.type, "xhttp");
+  assert.equal(result.config[3].protocol.protocol.type, "vless");
+  assert.equal(result.config[3].protocol.path, "/550e8400-e29b-41d4-a716-446655440000-xhttp");
+  assert.equal(result.config[3].address, "127.0.0.1:8001");
   assert.ok(JSON.stringify(result.config).includes("dummy-cloudflare-token"));
   assert.equal(result.config[0].state_dir, "/srv/argo/.tmp/certificates");
 });
@@ -48,13 +54,14 @@ test("supports Argo-only operation without creating ACME or TUIC entries", () =>
   });
   assert.equal(result.config.length, 1);
   assert.equal(result.config[0].protocol.type, "xhttp");
+  assert.equal(result.config[0].global_settings, undefined);
 });
 
 test("supports TUIC-only operation without an Argo origin", () => {
   const result = buildConfig({ ...env, ARGO_DOMAIN: "", ARGO_AUTH: "" }, {
     uuid: "550e8400-e29b-41d4-a716-446655440000", tuicPassword: "password",
   });
-  assert.equal(result.config.length, 2);
+  assert.equal(result.config.length, 3);
   assert.equal(result.enableArgo, false);
 });
 
