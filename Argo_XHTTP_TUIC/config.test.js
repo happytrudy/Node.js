@@ -2,7 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { buildConfig, buildCaddyfile, parsePort, validUuid, getIdentity } = require("./index");
+const { buildConfig, buildLinks, buildCaddyfile, parsePort, validUuid, getIdentity } = require("./index");
 
 const env = {
   TUIC_PORT: "4433",
@@ -20,23 +20,17 @@ test("emits shoes XHTTP and TUIC configuration with DNS-01 cert source", () => {
     uuid: "550e8400-e29b-41d4-a716-446655440000",
     tuicPassword: "generated-password",
   });
-  assert.equal(result.config.length, 4);
+  assert.equal(result.config.length, 3);
   assert.equal(result.config[0].type, "acme");
   assert.equal(result.config[0].challenge.provider, "cloudflare");
   assert.equal(result.config[0].challenge.api_token, "dummy-cloudflare-token");
   assert.equal(result.config[1].protocol.type, "tuic");
   assert.equal(result.config[1].address, "[::]:4433");
   assert.equal(result.config[1].quic_settings.certificate_source, "tuic-acme");
-  assert.deepEqual(result.config[2].global_settings.lantern, {
-    listen: "0.0.0.0:8443",
-    public_host: "tuic.example.com",
-    certificate_source: "tuic-acme",
-    state_dir: "/srv/argo/.tmp/lantern",
-  });
-  assert.equal(result.config[3].protocol.type, "xhttp");
-  assert.equal(result.config[3].protocol.protocol.type, "vless");
-  assert.equal(result.config[3].protocol.path, "/550e8400-e29b-41d4-a716-446655440000-xhttp");
-  assert.equal(result.config[3].address, "127.0.0.1:8001");
+  assert.equal(result.config[2].protocol.type, "xhttp");
+  assert.equal(result.config[2].protocol.protocol.type, "vless");
+  assert.equal(result.config[2].protocol.path, "/550e8400-e29b-41d4-a716-446655440000-xhttp");
+  assert.equal(result.config[2].address, "127.0.0.1:8001");
   assert.ok(JSON.stringify(result.config).includes("dummy-cloudflare-token"));
   assert.equal(result.config[0].state_dir, "/srv/argo/.tmp/certificates");
 });
@@ -76,7 +70,6 @@ test("TUIC-only site has no XHTTP route and Argo-only site uses the Argo domain"
 
 test("rejects TCP port collisions and unsafe path delimiters", () => {
   assert.throws(() => buildConfig({ ...env, CADDY_HTTPS_PORT: "8001" }), /TCP/);
-  assert.throws(() => buildConfig({ ...env, CADDY_HTTPS_PORT: "8443" }), /TCP/);
   for (const XHTTP_PATH of ["/edge*", "/edge{", '/edge"', "/edge\\", "/edge\npath"]) {
     assert.throws(() => buildConfig({ ...env, XHTTP_PATH }));
   }
@@ -88,14 +81,13 @@ test("supports Argo-only operation without creating ACME or TUIC entries", () =>
   });
   assert.equal(result.config.length, 1);
   assert.equal(result.config[0].protocol.type, "xhttp");
-  assert.equal(result.config[0].global_settings, undefined);
 });
 
 test("supports TUIC-only operation without an Argo origin", () => {
   const result = buildConfig({ ...env, ARGO_DOMAIN: "", ARGO_AUTH: "" }, {
     uuid: "550e8400-e29b-41d4-a716-446655440000", tuicPassword: "password",
   });
-  assert.equal(result.config.length, 3);
+  assert.equal(result.config.length, 2);
   assert.equal(result.enableArgo, false);
 });
 
@@ -119,4 +111,21 @@ test("identity is stable for the same machine hostname seed", () => {
   assert.notEqual(first.uuid, other.uuid);
   assert.notEqual(first.password, other.password);
   assert.equal(validUuid(first.uuid), true);
+});
+
+test("restores subscription links and omits the Lantern management listener", () => {
+  const settings = buildConfig(env, {
+    uuid: "550e8400-e29b-41d4-a716-446655440000", tuicPassword: "password",
+  });
+  assert.equal(settings.config.some((entry) => entry.global_settings?.lantern), false);
+  assert.equal(settings.lanternPort, undefined);
+  const links = buildLinks(settings, "2001:db8::1", "cdn.example.com", 443);
+  assert.equal(links.length, 2);
+  const tuic = new URL(links[0]);
+  assert.equal(tuic.hostname, "[2001:db8::1]");
+  assert.equal(tuic.port, "4433");
+  assert.equal(tuic.searchParams.get("sni"), "tuic.example.com");
+  const xhttp = new URL(links[1]);
+  assert.equal(xhttp.searchParams.get("path"), settings.xhttpPath);
+  assert.equal(xhttp.searchParams.get("host"), "tunnel.example.com");
 });

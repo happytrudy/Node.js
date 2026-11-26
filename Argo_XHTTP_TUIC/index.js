@@ -10,7 +10,6 @@ const { spawn, execFileSync } = require("node:child_process");
 
 // ========= shoes TUIC + Argo XHTTP 固定隧道配置 =========
 const TUIC_PORT = ""; // TUIC UDP 直连端口，留空表示关闭
-const LANTERN_PORT = "8443"; // Lantern HTTPS 管理端口
 const ARGO_DOMAIN = ""; // Cloudflare Tunnel Public Hostname
 const ARGO_AUTH = ""; // Cloudflare Named Tunnel Token
 const CERT_DOMAIN = ""; // TUIC 证书域名，必须托管在 Cloudflare
@@ -34,6 +33,10 @@ const CADDYFILE_PATH = path.join(DATA_DIR, "Caddyfile");
 const UUID = ""; // 留空时由当前系统 hostname 稳定派生
 const TUIC_PASSWORD = ""; // 留空时由当前系统 hostname 稳定派生
 const XHTTP_PATH = ""; // 自定义分流路径，留空使用 /<UUID>-xhttp
+const URL_PATH = path.join(ROOT, "sub.txt");
+const CFIP = "www.teamviewer.com";
+const CFPORT = "443";
+const SERVER_IP = "";
 const ARCHIVE_URL = `https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${process.arch === "arm64" ? "arm64" : "amd64"}`;
 const EDGE_NAMES = {
   HKG: "香港", TPE: "台湾", NRT: "东京", HND: "东京", KIX: "大阪", ICN: "韩国",
@@ -85,7 +88,6 @@ function buildConfig(env, { filePath, uuid, tuicPassword } = {}) {
   const cfToken = value(env, "CF_API_TOKEN");
   const directoryUrl = value(env, "ACME_DIRECTORY_URL", "https://acme-v02.api.letsencrypt.org/directory");
   const tuicPort = parsePort(value(env, "TUIC_PORT"), "TUIC_PORT", { optional: true });
-  const lanternPort = parsePort(value(env, "LANTERN_PORT", "8443"), "LANTERN_PORT");
   const argoPort = parsePort(value(env, "ARGO_PORT", "8001"), "ARGO_PORT");
   const caddyHttpsPort = parsePort(value(env, "CADDY_HTTPS_PORT") || tuicPort || "443", "CADDY_HTTPS_PORT");
   const argoDomain = value(env, "ARGO_DOMAIN");
@@ -95,9 +97,6 @@ function buildConfig(env, { filePath, uuid, tuicPassword } = {}) {
   const enableArgo = Boolean(argoDomain && argoToken);
   if (!enableTuic && !enableArgo) throw new Error("Set TUIC_PORT and/or both ARGO_DOMAIN and ARGO_AUTH");
   if (enableArgo && caddyHttpsPort === argoPort) throw new Error("CADDY_HTTPS_PORT and ARGO_PORT must use different TCP ports");
-  if (enableTuic && [caddyHttpsPort, enableArgo ? argoPort : null].includes(lanternPort)) {
-    throw new Error("LANTERN_PORT conflicts with a gateway TCP listener");
-  }
 
   let clientUuid = uuid || value(env, "UUID") || crypto.randomUUID();
   if (!validUuid(clientUuid)) throw new Error("UUID must be a valid UUID v4");
@@ -124,16 +123,6 @@ function buildConfig(env, { filePath, uuid, tuicPassword } = {}) {
       protocol: { type: "tuic", uuid: clientUuid, password, zero_rtt_handshake: false },
       rules: ["allow-all-direct"],
     });
-    config.push({
-      global_settings: {
-        lantern: {
-          listen: `0.0.0.0:${lanternPort}`,
-          public_host: certDomain,
-          certificate_source: "tuic-acme",
-          state_dir: path.join(fileRoot, "lantern"),
-        },
-      },
-    });
   }
   if (enableArgo) {
     validateDnsName(argoDomain, "ARGO_DOMAIN");
@@ -151,7 +140,7 @@ function buildConfig(env, { filePath, uuid, tuicPassword } = {}) {
   }
   return {
     config, uuid: clientUuid, tuicPassword: password, enableTuic, enableArgo,
-    tuicPort, lanternPort, argoPort, argoDomain: enableArgo ? validateDnsName(argoDomain, "ARGO_DOMAIN") : "",
+    tuicPort, argoPort, argoDomain: enableArgo ? validateDnsName(argoDomain, "ARGO_DOMAIN") : "",
     caddyHttpsPort,
     siteDomain: validateDnsName(certDomain || argoDomain, "SITE_DOMAIN (CERT_DOMAIN or ARGO_DOMAIN)"),
     siteRoot: path.resolve(ROOT, value(env, "SITE_ROOT") || value(env, "ARGO_SITE_ROOT") || value(env, "TUIC_SITE_ROOT", "site")),
@@ -332,6 +321,28 @@ function getIdentity(seed = os.hostname() || "fixed-seed") {
   return { uuid, password };
 }
 
+function hostPort(raw, defaultPort) {
+  const port = Number.parseInt(String(raw || defaultPort), 10);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("CFPORT must be between 1 and 65535");
+  return port;
+}
+
+function fetchPublicIp() {
+  const override = String(SERVER_IP || "").trim();
+  if (override) return Promise.resolve(override);
+  const requestIp = (url) => new Promise((resolve, reject) => {
+    https.get(url, { timeout: 4000, headers: { "User-Agent": "Argo_XHTTP_TUIC/shoes" } }, (response) => {
+      let body = "";
+      response.setEncoding("utf8");
+      response.on("data", (chunk) => { body += chunk; });
+      response.on("end", () => response.statusCode === 200 && body.trim() ? resolve(body.trim()) : reject(new Error("public IP lookup failed")));
+    }).on("timeout", function onTimeout() { this.destroy(new Error("public IP lookup timed out")); }).on("error", reject);
+  });
+  return requestIp("https://api.ipify.org")
+    .catch(() => requestIp("https://ipv4.icanhazip.com"))
+    .catch(() => "127.0.0.1");
+}
+
 function followRedirect(url, response, remaining = 8) {
   if (remaining <= 0) {
     response.resume();
@@ -482,6 +493,38 @@ function spawnTunnel(settings) {
   });
 }
 
+function buildLinks(settings, publicIp, cfIp, cfPort) {
+  const links = [];
+  if (settings.enableTuic) {
+    const query = new URLSearchParams({ sni: settings.certDomain, alpn: "h3", congestion_control: "bbr", udp_relay_mode: "native" });
+    links.push(`tuic://${encodeURIComponent(settings.uuid)}:${encodeURIComponent(settings.tuicPassword)}@${uriHost(publicIp)}:${settings.tuicPort}?${query.toString()}#TUIC-shoes`);
+  }
+  if (settings.enableArgo) {
+    const query = new URLSearchParams({
+      encryption: "none", security: "tls", alpn: "h3", sni: settings.argoDomain,
+      fp: "chrome", type: "xhttp", mode: "auto", host: settings.argoDomain, path: settings.xhttpPath,
+    });
+    links.push(`vless://${settings.uuid}@${uriHost(cfIp)}:${cfPort}?${query.toString()}#Argo-XHTTP-shoes`);
+  }
+  return links;
+}
+
+function uriHost(host) {
+  const value = String(host).trim();
+  if (!value || /[\s/@?#]/.test(value)) throw new Error("CFIP/SERVER_IP must be an IP address or DNS hostname");
+  return value.includes(":") && !value.startsWith("[") ? `[${value}]` : value;
+}
+
+function writeSubscription(links) {
+  const text = `${Buffer.from(links.join("\n")).toString("base64")}\n`;
+  ensurePrivateDir(path.dirname(URL_PATH));
+  writePrivate(URL_PATH, text);
+  log(`[链接] Base64 订阅已写入 ${URL_PATH}`);
+  log("===================== Base64 subscription =====================");
+  log(text.trim());
+  log("===============================================================");
+}
+
 async function shutdown(signal) {
   if (stopping) return;
   stopping = true;
@@ -515,7 +558,6 @@ async function main() {
   const identity = getIdentity();
   const settings = buildConfig({
     TUIC_PORT,
-    LANTERN_PORT,
     CERT_DOMAIN,
     CF_API_TOKEN,
     ACME_DIRECTORY_URL,
@@ -544,12 +586,16 @@ async function main() {
   if (settings.enableTuic) {
     const acme = settings.config.find((entry) => entry.type === "acme");
     log(`[ACME] state_dir：${acme.state_dir}`);
-    log(`[Lantern] HTTPS 管理端口 ${settings.lanternPort}；证书域名 ${settings.certDomain}`);
   }
   checkShoes(CONFIG_PATH);
 
   if (settings.enableArgo && !settings.argoToken) throw new Error("ARGO_AUTH must be a Cloudflare named-tunnel token");
   if (settings.enableArgo) await ensureCloudflared();
+  const publicIp = settings.enableTuic ? await fetchPublicIp() : "";
+  const cfIp = String(CFIP || "www.teamviewer.com").trim();
+  const cfPort = hostPort(CFPORT, 443);
+  const links = buildLinks(settings, publicIp, cfIp, cfPort);
+
   await ensureCaddy();
   checkCaddy(settings);
   log(`[初始化] shoes 配置已写入：${CONFIG_PATH}`);
@@ -560,7 +606,7 @@ async function main() {
     log(`[Cloudflare] 全路径回源 https://127.0.0.1:${settings.caddyHttpsPort}；开启 HTTP2 Origin`);
     log(`[Cloudflare] Origin Server Name 与 HTTP Host Header 均设为 ${settings.siteDomain}`);
   }
-  if (settings.enableTuic) log("[Lantern] 证书签发成功后，Shoes 将输出 Lantern 私有服务器链接和二维码");
+  writeSubscription(links);
 
   process.on("SIGINT", () => { void shutdown("SIGINT"); });
   process.on("SIGTERM", () => { void shutdown("SIGTERM"); });
@@ -602,7 +648,7 @@ function fetchAcmeTerms(directoryUrl) {
   });
 }
 
-module.exports = { buildConfig, buildCaddyfile, parsePort, validUuid, fetchAcmeTerms, checkShoes, getIdentity, genUuid, genPassword };
+module.exports = { buildConfig, buildLinks, buildCaddyfile, parsePort, validUuid, fetchAcmeTerms, checkShoes, getIdentity, genUuid, genPassword };
 
 if (require.main === module) {
   main().catch((error) => {
