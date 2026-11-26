@@ -15,6 +15,9 @@ const ARGO_DOMAIN = ""; // Cloudflare Tunnel Public Hostname
 const ARGO_AUTH = ""; // Cloudflare Named Tunnel Token
 const CERT_DOMAIN = ""; // TUIC 证书域名，必须托管在 Cloudflare
 const CF_API_TOKEN = ""; // Zone:Read + DNS:Edit API Token
+const CADDY_HTTPS_PORT = ""; // 网站 HTTPS TCP 端口，留空跟随 TUIC_PORT，TUIC 关闭时使用 443
+// Caddy 自动签发网站证书，域名需直连本机且公网 TCP 443 可达（改端口时需映射证书验证端口）
+const SITE_ROOT = "site"; // 网站目录，放置 index.html 和静态资源，相对本 JS 所在目录
 // ========= 配置结束 =========
 
 const ROOT = __dirname;
@@ -26,9 +29,11 @@ const DATA_DIR = path.join(ROOT, ".tmp");
 const SHOES_BIN = path.join(ROOT, "shoes-x86_64-unknown-linux-musl");
 const CLOUDFLARED_BIN = path.join(DATA_DIR, "cloudflared");
 const CONFIG_PATH = path.join(DATA_DIR, "shoes.yaml");
+const CADDY_BIN = path.join(DATA_DIR, "caddy");
+const CADDYFILE_PATH = path.join(DATA_DIR, "Caddyfile");
 const UUID = ""; // 留空时由当前系统 hostname 稳定派生
 const TUIC_PASSWORD = ""; // 留空时由当前系统 hostname 稳定派生
-const XHTTP_PATH = "";
+const XHTTP_PATH = ""; // 自定义分流路径，留空使用 /<UUID>-xhttp
 const ARCHIVE_URL = `https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${process.arch === "arm64" ? "arm64" : "amd64"}`;
 const EDGE_NAMES = {
   HKG: "香港", TPE: "台湾", NRT: "东京", HND: "东京", KIX: "大阪", ICN: "韩国",
@@ -42,6 +47,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let stopping = false;
 let shoesChild;
 let tunnelChild;
+let caddyChild;
 let retryTimers = new Set();
 
 function value(env, name, fallback = "") {
@@ -81,12 +87,17 @@ function buildConfig(env, { filePath, uuid, tuicPassword } = {}) {
   const tuicPort = parsePort(value(env, "TUIC_PORT"), "TUIC_PORT", { optional: true });
   const lanternPort = parsePort(value(env, "LANTERN_PORT", "8443"), "LANTERN_PORT");
   const argoPort = parsePort(value(env, "ARGO_PORT", "8001"), "ARGO_PORT");
+  const caddyHttpsPort = parsePort(value(env, "CADDY_HTTPS_PORT") || tuicPort || "443", "CADDY_HTTPS_PORT");
   const argoDomain = value(env, "ARGO_DOMAIN");
   const argoToken = value(env, "ARGO_AUTH");
   if (Boolean(argoDomain) !== Boolean(argoToken)) throw new Error("ARGO_DOMAIN and ARGO_AUTH must be set together");
   const enableTuic = tuicPort !== null;
   const enableArgo = Boolean(argoDomain && argoToken);
   if (!enableTuic && !enableArgo) throw new Error("Set TUIC_PORT and/or both ARGO_DOMAIN and ARGO_AUTH");
+  if (enableArgo && caddyHttpsPort === argoPort) throw new Error("CADDY_HTTPS_PORT and ARGO_PORT must use different TCP ports");
+  if (enableTuic && [caddyHttpsPort, enableArgo ? argoPort : null].includes(lanternPort)) {
+    throw new Error("LANTERN_PORT conflicts with a gateway TCP listener");
+  }
 
   let clientUuid = uuid || value(env, "UUID") || crypto.randomUUID();
   if (!validUuid(clientUuid)) throw new Error("UUID must be a valid UUID v4");
@@ -127,7 +138,7 @@ function buildConfig(env, { filePath, uuid, tuicPassword } = {}) {
   if (enableArgo) {
     validateDnsName(argoDomain, "ARGO_DOMAIN");
     const xhttpPath = value(env, "XHTTP_PATH") || `/${clientUuid}-xhttp`;
-    if (!xhttpPath.startsWith("/") || /[\s\r\n?#]/.test(xhttpPath)) throw new Error("XHTTP_PATH must start with / and contain no whitespace, query, or fragment");
+    if (!xhttpPath.startsWith("/") || /[\s?#*{}"`\\]/.test(xhttpPath)) throw new Error("XHTTP_PATH must start with / and contain no whitespace, query, fragment, wildcard, or Caddyfile delimiters");
     const argoProtocol = value(env, "ARGO_PROTOCOL", "quic").toLowerCase();
     if (argoProtocol !== "quic") throw new Error("ARGO_PROTOCOL must be quic");
     const argoConnections = Number(value(env, "ARGO_CONNECTIONS", "1"));
@@ -141,11 +152,142 @@ function buildConfig(env, { filePath, uuid, tuicPassword } = {}) {
   return {
     config, uuid: clientUuid, tuicPassword: password, enableTuic, enableArgo,
     tuicPort, lanternPort, argoPort, argoDomain: enableArgo ? validateDnsName(argoDomain, "ARGO_DOMAIN") : "",
+    caddyHttpsPort,
+    siteDomain: validateDnsName(certDomain || argoDomain, "SITE_DOMAIN (CERT_DOMAIN or ARGO_DOMAIN)"),
+    siteRoot: path.resolve(ROOT, value(env, "SITE_ROOT") || value(env, "ARGO_SITE_ROOT") || value(env, "TUIC_SITE_ROOT", "site")),
     xhttpPath: value(env, "XHTTP_PATH") || `/${clientUuid}-xhttp`,
     certDomain: enableTuic ? validateDnsName(certDomain, "CERT_DOMAIN") : "",
     argoToken, argoProtocol: value(env, "ARGO_PROTOCOL", "quic").toLowerCase(),
     argoConnections: Number(value(env, "ARGO_CONNECTIONS", "1")),
   };
+}
+
+function buildCaddyfile(settings) {
+  const quote = (input) => JSON.stringify(String(input));
+  const lines = [
+    "{",
+    "\tadmin off",
+    "\tauto_https disable_redirects",
+    "\tservers {",
+    "\t\tprotocols h1 h2",
+    "\t}",
+    "}",
+    `https://${settings.siteDomain}:${settings.caddyHttpsPort} {`,
+  ];
+  if (settings.enableArgo) {
+    const basePath = settings.xhttpPath.replace(/\/+$/, "");
+    lines.push(
+      `\t@xhttp path ${quote(settings.xhttpPath)} ${quote(`${basePath}/*`)}`,
+      "\thandle @xhttp {",
+      `\t\treverse_proxy 127.0.0.1:${settings.argoPort} {`,
+      "\t\t\tflush_interval -1",
+      "\t\t}",
+      "\t}",
+    );
+  }
+  lines.push("\thandle {", `\t\troot * ${quote(settings.siteRoot)}`, "\t\tfile_server", "\t}", "}");
+  return `${lines.join("\n")}\n`;
+}
+
+function fetchCaddyReleaseAsset() {
+  const arch = process.arch === "arm64" ? "arm64" : process.arch === "x64" ? "amd64" : "";
+  if (process.platform !== "linux" || !arch) throw new Error("Caddy 自动下载仅支持 Linux amd64/arm64");
+  return new Promise((resolve, reject) => {
+    https.get("https://api.github.com/repos/caddyserver/caddy/releases/latest", {
+      headers: { "User-Agent": "Argo_XHTTP_TUIC", Accept: "application/vnd.github+json" },
+    }, (response) => {
+      if (response.statusCode !== 200) {
+        response.resume();
+        reject(new Error(`读取 Caddy GitHub Release 失败：HTTP ${response.statusCode}`));
+        return;
+      }
+      let body = "";
+      response.setEncoding("utf8");
+      response.on("data", (chunk) => { body += chunk; });
+      response.on("end", () => {
+        try {
+          const release = JSON.parse(body);
+          const asset = release.assets.find((item) => new URL(item.browser_download_url).pathname.endsWith(`_linux_${arch}.tar.gz`));
+          if (!asset) throw new Error(`Caddy Release 未提供 Linux ${arch} 压缩包`);
+          resolve(new URL(asset.browser_download_url));
+        } catch (error) { reject(error); }
+      });
+    }).on("error", reject);
+  });
+}
+
+async function ensureCaddy() {
+  if (fs.existsSync(CADDY_BIN)) return;
+  const url = await fetchCaddyReleaseAsset();
+  const archive = `${CADDY_BIN}.tar.gz`;
+  await new Promise((resolve, reject) => {
+    const request = https.get(url, { headers: { "User-Agent": "Argo_XHTTP_TUIC" } }, (response) => {
+      if ([301, 302, 303, 307, 308].includes(response.statusCode)) {
+        const next = response.headers.location && new URL(response.headers.location, url);
+        response.resume();
+        if (!next || next.protocol !== "https:") return reject(new Error("Caddy 下载跳转无效"));
+        downloadCaddyArchive(next, archive).then(resolve, reject);
+        return;
+      }
+      if (response.statusCode !== 200) {
+        response.resume();
+        reject(new Error(`Caddy 下载失败：HTTP ${response.statusCode}`));
+        return;
+      }
+      const output = fs.createWriteStream(archive, { mode: 0o600 });
+      response.pipe(output);
+      output.on("finish", () => output.close(resolve));
+      output.on("error", reject);
+    });
+    request.on("error", reject);
+    request.setTimeout(30000, () => request.destroy(new Error("Caddy 下载超时")));
+  });
+  try {
+    execFileSync("tar", ["-xzf", archive, "-C", DATA_DIR, "caddy"], { stdio: "ignore" });
+    fs.chmodSync(CADDY_BIN, 0o700);
+  } finally {
+    fs.rmSync(archive, { force: true });
+  }
+}
+
+function checkCaddy(settings) {
+  const caddyfile = buildCaddyfile(settings);
+  writePrivate(CADDYFILE_PATH, caddyfile);
+  execFileSync(CADDY_BIN, ["validate", "--config", CADDYFILE_PATH, "--adapter", "caddyfile"], {
+    stdio: "inherit", timeout: 30000,
+  });
+}
+
+function spawnCaddy(settings) {
+  if (stopping) return;
+  caddyChild = spawn(CADDY_BIN, ["run", "--config", CADDYFILE_PATH, "--adapter", "caddyfile"], {
+    stdio: ["ignore", "inherit", "inherit"], env: process.env,
+  });
+  attachLogs(caddyChild, "caddy");
+  caddyChild.on("exit", (code, signal) => {
+    caddyChild = undefined;
+    if (stopping) return;
+    log(`[警告] Caddy 已退出（code=${code}, signal=${signal}），3 秒后重启`);
+    scheduleRetry(() => spawnCaddy(settings), 3000, "caddy");
+  });
+}
+
+function downloadCaddyArchive(url, archive) {
+  return new Promise((resolve, reject) => {
+    const request = https.get(url, { headers: { "User-Agent": "Argo_XHTTP_TUIC" } }, (response) => {
+      if (response.statusCode !== 200) {
+        response.resume();
+        reject(new Error(`Caddy 下载失败：HTTP ${response.statusCode}`));
+        return;
+      }
+      const output = fs.createWriteStream(archive, { mode: 0o600 });
+      response.pipe(output);
+      output.on("finish", () => output.close(resolve));
+      output.on("error", reject);
+    });
+    request.on("error", reject);
+    request.setTimeout(30000, () => request.destroy(new Error("Caddy 下载超时")));
+  });
 }
 
 function ensurePrivateDir(dir) {
@@ -346,7 +488,7 @@ async function shutdown(signal) {
   log(`[退出] 收到 ${signal}，停止子进程`);
   for (const timer of retryTimers) clearTimeout(timer);
   retryTimers.clear();
-  const children = [shoesChild, tunnelChild].filter(Boolean);
+  const children = [shoesChild, tunnelChild, caddyChild].filter(Boolean);
   for (const child of children) {
     try { child.kill("SIGTERM"); } catch {}
   }
@@ -385,6 +527,8 @@ async function main() {
     ARGO_PROTOCOL,
     ARGO_CONNECTIONS,
     XHTTP_PATH,
+    CADDY_HTTPS_PORT: CADDY_HTTPS_PORT || TUIC_PORT || "443",
+    SITE_ROOT,
   }, {
     filePath: DATA_DIR,
     uuid: identity.uuid,
@@ -406,14 +550,22 @@ async function main() {
 
   if (settings.enableArgo && !settings.argoToken) throw new Error("ARGO_AUTH must be a Cloudflare named-tunnel token");
   if (settings.enableArgo) await ensureCloudflared();
+  await ensureCaddy();
+  checkCaddy(settings);
   log(`[初始化] shoes 配置已写入：${CONFIG_PATH}`);
   if (settings.enableTuic) log(`[TUIC] QUIC 监听端口 ${settings.tuicPort}；证书由 shoes Cloudflare DNS-01 provider 管理`);
   if (settings.enableArgo) log(`[Argo] xHTTP/VLESS 回源 127.0.0.1:${settings.argoPort}，路径 ${settings.xhttpPath}`);
+  log(`[Caddy] HTTPS https://${settings.siteDomain}:${settings.caddyHttpsPort}（HTTP/1.1、HTTP/2 TCP）；目录 ${settings.siteRoot}`);
+  if (settings.enableArgo) {
+    log(`[Cloudflare] 全路径回源 https://127.0.0.1:${settings.caddyHttpsPort}；开启 HTTP2 Origin`);
+    log(`[Cloudflare] Origin Server Name 与 HTTP Host Header 均设为 ${settings.siteDomain}`);
+  }
   if (settings.enableTuic) log("[Lantern] 证书签发成功后，Shoes 将输出 Lantern 私有服务器链接和二维码");
 
   process.on("SIGINT", () => { void shutdown("SIGINT"); });
   process.on("SIGTERM", () => { void shutdown("SIGTERM"); });
   spawnShoes(CONFIG_PATH);
+  spawnCaddy(settings);
   if (settings.enableArgo) spawnTunnel(settings);
   process.stdin.resume();
 }
@@ -450,7 +602,7 @@ function fetchAcmeTerms(directoryUrl) {
   });
 }
 
-module.exports = { buildConfig, parsePort, validUuid, fetchAcmeTerms, checkShoes, getIdentity, genUuid, genPassword };
+module.exports = { buildConfig, buildCaddyfile, parsePort, validUuid, fetchAcmeTerms, checkShoes, getIdentity, genUuid, genPassword };
 
 if (require.main === module) {
   main().catch((error) => {

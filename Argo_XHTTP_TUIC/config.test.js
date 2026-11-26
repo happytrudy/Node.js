@@ -2,7 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { buildConfig, parsePort, validUuid, getIdentity } = require("./index");
+const { buildConfig, buildCaddyfile, parsePort, validUuid, getIdentity } = require("./index");
 
 const env = {
   TUIC_PORT: "4433",
@@ -46,6 +46,40 @@ test("uses an explicit XHTTP path when provided", () => {
     uuid: "550e8400-e29b-41d4-a716-446655440000",
   });
   assert.equal(result.config[0].protocol.path, "/custom");
+});
+
+test("serves one HTTPS site and routes the configured XHTTP path to shoes", () => {
+  const settings = buildConfig({
+    ...env, XHTTP_PATH: "/edge", CADDY_HTTPS_PORT: "9443", SITE_ROOT: "./web",
+  }, { uuid: "550e8400-e29b-41d4-a716-446655440000", tuicPassword: "password" });
+  const caddyfile = buildCaddyfile(settings);
+  assert.match(caddyfile, /@xhttp path "\/edge" "\/edge\/\*"/);
+  assert.match(caddyfile, /reverse_proxy 127\.0\.0\.1:8001/);
+  assert.match(caddyfile, /https:\/\/tuic\.example\.com:9443/);
+  assert.equal((caddyfile.match(/file_server/g) || []).length, 1);
+  assert.match(caddyfile, /protocols h1 h2\n/);
+  assert.equal(settings.siteRoot, require("node:path").join(__dirname, "web"));
+});
+
+test("allows Caddy TCP and TUIC UDP to share the configured port number", () => {
+  const settings = buildConfig({ ...env, TUIC_PORT: "443", CADDY_HTTPS_PORT: "443" });
+  assert.equal(settings.caddyHttpsPort, settings.tuicPort);
+  assert.equal(buildConfig(env).caddyHttpsPort, 4433);
+});
+
+test("TUIC-only site has no XHTTP route and Argo-only site uses the Argo domain", () => {
+  const tuic = buildConfig({ ...env, ARGO_DOMAIN: "", ARGO_AUTH: "" });
+  assert.doesNotMatch(buildCaddyfile(tuic), /reverse_proxy/);
+  const argo = buildConfig({ ARGO_DOMAIN: "tunnel.example.com", ARGO_AUTH: "token" });
+  assert.match(buildCaddyfile(argo), /https:\/\/tunnel\.example\.com:443/);
+});
+
+test("rejects TCP port collisions and unsafe path delimiters", () => {
+  assert.throws(() => buildConfig({ ...env, CADDY_HTTPS_PORT: "8001" }), /TCP/);
+  assert.throws(() => buildConfig({ ...env, CADDY_HTTPS_PORT: "8443" }), /TCP/);
+  for (const XHTTP_PATH of ["/edge*", "/edge{", '/edge"', "/edge\\", "/edge\npath"]) {
+    assert.throws(() => buildConfig({ ...env, XHTTP_PATH }));
+  }
 });
 
 test("supports Argo-only operation without creating ACME or TUIC entries", () => {
