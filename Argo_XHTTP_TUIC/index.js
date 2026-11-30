@@ -14,13 +14,12 @@ const ARGO_DOMAIN = ""; // Cloudflare Tunnel Public Hostname
 const ARGO_AUTH = ""; // Cloudflare Named Tunnel Token
 const CERT_DOMAIN = ""; // TUIC 证书域名，必须托管在 Cloudflare
 const CF_API_TOKEN = ""; // Zone:Read + DNS:Edit API Token
-const CADDY_HTTPS_PORT = ""; // 网站 HTTPS TCP 端口，留空跟随 TUIC_PORT，TUIC 关闭时使用 443
-// Caddy 自动签发网站证书，域名需直连本机且公网 TCP 443 可达（改端口时需映射证书验证端口）
+const CADDY_HTTPS_PORT = ""; // Caddy HTTPS 回源 TCP 端口，留空跟随 TUIC_PORT，TUIC 关闭时使用 443
 const SITE_ROOT = "site"; // 网站目录，放置 index.html 和静态资源，相对本 JS 所在目录
 // ========= 配置结束 =========
 
 const ROOT = __dirname;
-const ARGO_PORT = "8001";
+const XHTTP_PORT = "8001"; // Shoes 的本机 XHTTP TCP 端口，供 Caddy 转发，不能与 Caddy HTTPS TCP 端口相同
 const ARGO_PROTOCOL = "quic";
 const ARGO_CONNECTIONS = "1";
 const ACME_DIRECTORY_URL = "https://acme-v02.api.letsencrypt.org/directory";
@@ -88,7 +87,7 @@ function buildConfig(env, { filePath, uuid, tuicPassword } = {}) {
   const cfToken = value(env, "CF_API_TOKEN");
   const directoryUrl = value(env, "ACME_DIRECTORY_URL", "https://acme-v02.api.letsencrypt.org/directory");
   const tuicPort = parsePort(value(env, "TUIC_PORT"), "TUIC_PORT", { optional: true });
-  const argoPort = parsePort(value(env, "ARGO_PORT", "8001"), "ARGO_PORT");
+  const argoPort = parsePort(value(env, "XHTTP_PORT", value(env, "ARGO_PORT", "8001")), "XHTTP_PORT");
   const caddyHttpsPort = parsePort(value(env, "CADDY_HTTPS_PORT") || tuicPort || "443", "CADDY_HTTPS_PORT");
   const argoDomain = value(env, "ARGO_DOMAIN");
   const argoToken = value(env, "ARGO_AUTH");
@@ -96,7 +95,12 @@ function buildConfig(env, { filePath, uuid, tuicPassword } = {}) {
   const enableTuic = tuicPort !== null;
   const enableArgo = Boolean(argoDomain && argoToken);
   if (!enableTuic && !enableArgo) throw new Error("Set TUIC_PORT and/or both ARGO_DOMAIN and ARGO_AUTH");
-  if (enableArgo && caddyHttpsPort === argoPort) throw new Error("CADDY_HTTPS_PORT and ARGO_PORT must use different TCP ports");
+  if (enableArgo && caddyHttpsPort === argoPort) {
+    throw new Error("CADDY_HTTPS_PORT is the Caddy HTTPS listener and XHTTP_PORT is the Shoes backend. They must use different TCP ports. Point Cloudflare Tunnel to the Caddy HTTPS port.");
+  }
+  if (enableArgo && !cfToken) throw new Error("Caddy DNS-01 requires CF_API_TOKEN with Zone:Read and DNS:Edit permissions");
+  if (enableArgo) validateDnsName(argoDomain, "ARGO_DOMAIN");
+  if (enableTuic) validateDnsName(certDomain, "CERT_DOMAIN");
 
   let clientUuid = uuid || value(env, "UUID") || crypto.randomUUID();
   if (!validUuid(clientUuid)) throw new Error("UUID must be a valid UUID v4");
@@ -119,8 +123,17 @@ function buildConfig(env, { filePath, uuid, tuicPassword } = {}) {
     });
     config.push({
       address: `[::]:${tuicPort}`, transport: "quic",
-      quic_settings: { certificate_source: "tuic-acme", alpn_protocols: ["h3"] },
-      protocol: { type: "tuic", uuid: clientUuid, password, zero_rtt_handshake: false },
+      quic_settings: {
+        certificate_source: "tuic-acme", alpn_protocols: ["h3"],
+        congestion_control: { controller: "bbr", initial_window: 1048576 },
+        initial_mtu: 1200, min_mtu: 1200, pmtu: false, gso: true,
+        send_window: 16777216, receive_window: 8388608, max_idle_time: 60,
+      },
+      protocol: {
+        type: "tuic", uuid: clientUuid, password, zero_rtt_handshake: false,
+        auth_timeout: 5, task_negotiation_timeout: 10,
+        gc_interval: 10, gc_lifetime: 30, stream_timeout: 120,
+      },
       rules: ["allow-all-direct"],
     });
   }
@@ -142,7 +155,8 @@ function buildConfig(env, { filePath, uuid, tuicPassword } = {}) {
     config, uuid: clientUuid, tuicPassword: password, enableTuic, enableArgo,
     tuicPort, argoPort, argoDomain: enableArgo ? validateDnsName(argoDomain, "ARGO_DOMAIN") : "",
     caddyHttpsPort,
-    siteDomain: validateDnsName(certDomain || argoDomain, "SITE_DOMAIN (CERT_DOMAIN or ARGO_DOMAIN)"),
+    siteDomains: [...new Set([certDomain, argoDomain].filter(Boolean).map((domain) =>
+      validateDnsName(domain, domain === certDomain ? "CERT_DOMAIN" : "ARGO_DOMAIN")))],
     siteRoot: path.resolve(ROOT, value(env, "SITE_ROOT") || value(env, "ARGO_SITE_ROOT") || value(env, "TUIC_SITE_ROOT", "site")),
     xhttpPath: value(env, "XHTTP_PATH") || `/${clientUuid}-xhttp`,
     certDomain: enableTuic ? validateDnsName(certDomain, "CERT_DOMAIN") : "",
@@ -157,11 +171,12 @@ function buildCaddyfile(settings) {
     "{",
     "\tadmin off",
     "\tauto_https disable_redirects",
+    "\tacme_dns cloudflare {env.CADDY_CF_API_TOKEN}",
     "\tservers {",
     "\t\tprotocols h1 h2",
     "\t}",
     "}",
-    `https://${settings.siteDomain}:${settings.caddyHttpsPort} {`,
+    `${settings.siteDomains.map((domain) => `https://${domain}:${settings.caddyHttpsPort}`).join(", ")} {`,
   ];
   if (settings.enableArgo) {
     const basePath = settings.xhttpPath.replace(/\/+$/, "");
@@ -206,36 +221,23 @@ function fetchCaddyReleaseAsset() {
 }
 
 async function ensureCaddy() {
-  if (fs.existsSync(CADDY_BIN)) return;
-  const url = await fetchCaddyReleaseAsset();
-  const archive = `${CADDY_BIN}.tar.gz`;
-  await new Promise((resolve, reject) => {
-    const request = https.get(url, { headers: { "User-Agent": "Argo_XHTTP_TUIC" } }, (response) => {
-      if ([301, 302, 303, 307, 308].includes(response.statusCode)) {
-        const next = response.headers.location && new URL(response.headers.location, url);
-        response.resume();
-        if (!next || next.protocol !== "https:") return reject(new Error("Caddy 下载跳转无效"));
-        downloadCaddyArchive(next, archive).then(resolve, reject);
-        return;
-      }
-      if (response.statusCode !== 200) {
-        response.resume();
-        reject(new Error(`Caddy 下载失败：HTTP ${response.statusCode}`));
-        return;
-      }
-      const output = fs.createWriteStream(archive, { mode: 0o600 });
-      response.pipe(output);
-      output.on("finish", () => output.close(resolve));
-      output.on("error", reject);
+  if (!fs.existsSync(CADDY_BIN)) {
+    const url = await fetchCaddyReleaseAsset();
+    const archive = `${CADDY_BIN}.tar.gz`;
+    await downloadCaddyArchive(url, archive);
+    try {
+      execFileSync("tar", ["-xzf", archive, "-C", DATA_DIR, "caddy"], { stdio: "ignore" });
+      fs.chmodSync(CADDY_BIN, 0o700);
+    } finally {
+      fs.rmSync(archive, { force: true });
+    }
+  }
+  const modules = execFileSync(CADDY_BIN, ["list-modules"], { encoding: "utf8" });
+  if (!modules.split(/\r?\n/).includes("dns.providers.cloudflare")) {
+    log("为 Caddy 安装 Cloudflare DNS-01 模块...");
+    execFileSync(CADDY_BIN, ["add-package", "github.com/caddy-dns/cloudflare"], {
+      stdio: "inherit", timeout: 10 * 60 * 1000,
     });
-    request.on("error", reject);
-    request.setTimeout(30000, () => request.destroy(new Error("Caddy 下载超时")));
-  });
-  try {
-    execFileSync("tar", ["-xzf", archive, "-C", DATA_DIR, "caddy"], { stdio: "ignore" });
-    fs.chmodSync(CADDY_BIN, 0o700);
-  } finally {
-    fs.rmSync(archive, { force: true });
   }
 }
 
@@ -244,20 +246,21 @@ function checkCaddy(settings) {
   writePrivate(CADDYFILE_PATH, caddyfile);
   execFileSync(CADDY_BIN, ["validate", "--config", CADDYFILE_PATH, "--adapter", "caddyfile"], {
     stdio: "inherit", timeout: 30000,
+    env: { ...process.env, CADDY_CF_API_TOKEN: CF_API_TOKEN },
   });
 }
 
-function spawnCaddy(settings) {
+function spawnCaddy(settings, env) {
   if (stopping) return;
   caddyChild = spawn(CADDY_BIN, ["run", "--config", CADDYFILE_PATH, "--adapter", "caddyfile"], {
-    stdio: ["ignore", "inherit", "inherit"], env: process.env,
+    stdio: ["ignore", "inherit", "inherit"], env,
   });
   attachLogs(caddyChild, "caddy");
   caddyChild.on("exit", (code, signal) => {
     caddyChild = undefined;
     if (stopping) return;
     log(`[警告] Caddy 已退出（code=${code}, signal=${signal}），3 秒后重启`);
-    scheduleRetry(() => spawnCaddy(settings), 3000, "caddy");
+    scheduleRetry(() => spawnCaddy(settings, env), 3000, "caddy");
   });
 }
 
@@ -563,7 +566,7 @@ async function main() {
     ACME_DIRECTORY_URL,
     TUIC_PASSWORD,
     UUID,
-    ARGO_PORT,
+    XHTTP_PORT,
     ARGO_DOMAIN,
     ARGO_AUTH,
     ARGO_PROTOCOL,
@@ -603,15 +606,15 @@ async function main() {
   if (settings.enableArgo) log(`[Argo] xHTTP/VLESS 回源 127.0.0.1:${settings.argoPort}，路径 ${settings.xhttpPath}`);
   log(`[Caddy] HTTPS https://${settings.siteDomain}:${settings.caddyHttpsPort}（HTTP/1.1、HTTP/2 TCP）；目录 ${settings.siteRoot}`);
   if (settings.enableArgo) {
-    log(`[Cloudflare] 全路径回源 https://127.0.0.1:${settings.caddyHttpsPort}；开启 HTTP2 Origin`);
-    log(`[Cloudflare] Origin Server Name 与 HTTP Host Header 均设为 ${settings.siteDomain}`);
+    log(`[Cloudflare] 全路径回源 https://127.0.0.1:${settings.caddyHttpsPort}，HTTP2 Origin 已启用`);
+    log(`[Cloudflare] Origin Server Name 使用 ${settings.siteDomains.join("、")} 中与回源域名匹配的域名`);
   }
   writeSubscription(links);
 
   process.on("SIGINT", () => { void shutdown("SIGINT"); });
   process.on("SIGTERM", () => { void shutdown("SIGTERM"); });
   spawnShoes(CONFIG_PATH);
-  spawnCaddy(settings);
+  spawnCaddy(settings, { ...process.env, CADDY_CF_API_TOKEN: CF_API_TOKEN });
   if (settings.enableArgo) spawnTunnel(settings);
   process.stdin.resume();
 }

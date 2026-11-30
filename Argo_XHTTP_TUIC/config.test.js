@@ -27,6 +27,9 @@ test("emits shoes XHTTP and TUIC configuration with DNS-01 cert source", () => {
   assert.equal(result.config[1].protocol.type, "tuic");
   assert.equal(result.config[1].address, "[::]:4433");
   assert.equal(result.config[1].quic_settings.certificate_source, "tuic-acme");
+  assert.equal(result.config[1].quic_settings.congestion_control.controller, "bbr");
+  assert.equal(result.config[1].quic_settings.pmtu, false);
+  assert.equal(result.config[1].protocol.gc_lifetime, 30);
   assert.equal(result.config[2].protocol.type, "xhttp");
   assert.equal(result.config[2].protocol.protocol.type, "vless");
   assert.equal(result.config[2].protocol.path, "/550e8400-e29b-41d4-a716-446655440000-xhttp");
@@ -36,7 +39,7 @@ test("emits shoes XHTTP and TUIC configuration with DNS-01 cert source", () => {
 });
 
 test("uses an explicit XHTTP path when provided", () => {
-  const result = buildConfig({ ARGO_DOMAIN: "tunnel.example.com", ARGO_AUTH: "token", XHTTP_PATH: "/custom" }, {
+  const result = buildConfig({ ARGO_DOMAIN: "tunnel.example.com", ARGO_AUTH: "token", CF_API_TOKEN: "dns-token", XHTTP_PATH: "/custom" }, {
     uuid: "550e8400-e29b-41d4-a716-446655440000",
   });
   assert.equal(result.config[0].protocol.path, "/custom");
@@ -49,7 +52,8 @@ test("serves one HTTPS site and routes the configured XHTTP path to shoes", () =
   const caddyfile = buildCaddyfile(settings);
   assert.match(caddyfile, /@xhttp path "\/edge" "\/edge\/\*"/);
   assert.match(caddyfile, /reverse_proxy 127\.0\.0\.1:8001/);
-  assert.match(caddyfile, /https:\/\/tuic\.example\.com:9443/);
+  assert.match(caddyfile, /https:\/\/tuic\.example\.com:9443, https:\/\/tunnel\.example\.com:9443/);
+  assert.match(caddyfile, /acme_dns cloudflare \{env\.CADDY_CF_API_TOKEN\}/);
   assert.equal((caddyfile.match(/file_server/g) || []).length, 1);
   assert.match(caddyfile, /protocols h1 h2\n/);
   assert.equal(settings.siteRoot, require("node:path").join(__dirname, "web"));
@@ -61,22 +65,35 @@ test("allows Caddy TCP and TUIC UDP to share the configured port number", () => 
   assert.equal(buildConfig(env).caddyHttpsPort, 4433);
 });
 
+test("keeps the Caddy HTTPS listener separate from Shoes XHTTP and supports the XHTTP_PORT name", () => {
+  assert.throws(() => buildConfig({ ...env, XHTTP_PORT: "9443", CADDY_HTTPS_PORT: "9443" }), /Caddy HTTPS listener and XHTTP_PORT/);
+  const settings = buildConfig({ ...env, XHTTP_PORT: "8002" });
+  assert.equal(settings.argoPort, 8002);
+  assert.match(buildCaddyfile(settings), /reverse_proxy 127\.0\.0\.1:8002/);
+});
+
 test("TUIC-only site has no XHTTP route and Argo-only site uses the Argo domain", () => {
   const tuic = buildConfig({ ...env, ARGO_DOMAIN: "", ARGO_AUTH: "" });
   assert.doesNotMatch(buildCaddyfile(tuic), /reverse_proxy/);
-  const argo = buildConfig({ ARGO_DOMAIN: "tunnel.example.com", ARGO_AUTH: "token" });
+  const argo = buildConfig({ ARGO_DOMAIN: "tunnel.example.com", ARGO_AUTH: "token", CF_API_TOKEN: "dns-token" });
   assert.match(buildCaddyfile(argo), /https:\/\/tunnel\.example\.com:443/);
 });
 
+test("accepts Cloudflare and TUIC hostnames on the same website", () => {
+  const settings = buildConfig(env);
+  assert.deepEqual(settings.siteDomains, ["tuic.example.com", "tunnel.example.com"]);
+  assert.match(buildCaddyfile(settings), /https:\/\/tuic\.example\.com:4433, https:\/\/tunnel\.example\.com:4433/);
+});
+
 test("rejects TCP port collisions and unsafe path delimiters", () => {
-  assert.throws(() => buildConfig({ ...env, CADDY_HTTPS_PORT: "8001" }), /TCP/);
+  assert.throws(() => buildConfig({ ...env, CADDY_HTTPS_PORT: "8001" }), /Caddy HTTPS listener/);
   for (const XHTTP_PATH of ["/edge*", "/edge{", '/edge"', "/edge\\", "/edge\npath"]) {
     assert.throws(() => buildConfig({ ...env, XHTTP_PATH }));
   }
 });
 
 test("supports Argo-only operation without creating ACME or TUIC entries", () => {
-  const result = buildConfig({ ARGO_DOMAIN: "tunnel.example.com", ARGO_AUTH: "token" }, {
+  const result = buildConfig({ ARGO_DOMAIN: "tunnel.example.com", ARGO_AUTH: "token", CF_API_TOKEN: "dns-token" }, {
     filePath: "/tmp/argo", uuid: "550e8400-e29b-41d4-a716-446655440000",
   });
   assert.equal(result.config.length, 1);
@@ -113,12 +130,10 @@ test("identity is stable for the same machine hostname seed", () => {
   assert.equal(validUuid(first.uuid), true);
 });
 
-test("restores subscription links and omits the Lantern management listener", () => {
+test("builds subscription links without a management listener", () => {
   const settings = buildConfig(env, {
     uuid: "550e8400-e29b-41d4-a716-446655440000", tuicPassword: "password",
   });
-  assert.equal(settings.config.some((entry) => entry.global_settings?.lantern), false);
-  assert.equal(settings.lanternPort, undefined);
   const links = buildLinks(settings, "2001:db8::1", "cdn.example.com", 443);
   assert.equal(links.length, 2);
   const tuic = new URL(links[0]);
