@@ -1,8 +1,8 @@
 {
-  "name": "argo-xhttp-tuic-shoes",
+  "name": "argo-xhttp-hysteria2",
   "version": "1.0.0",
   "private": true,
-  "description": "Cloudflare Argo XHTTP and direct TUIC using shoes",
+  "description": "Xray VLESS over Argo XHTTP and sing-box Hysteria2 with ACME",
   "main": "index.js",
   "type": "commonjs",
   "scripts": {
