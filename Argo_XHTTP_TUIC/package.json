@@ -2,7 +2,7 @@
   "name": "argo-xhttp-hysteria2",
   "version": "1.0.0",
   "private": true,
-  "description": "Xray VLESS over Argo XHTTP and sing-box Hysteria2 with ACME",
+  "description": "Xray VLESS over Argo XHTTP and Hysteria2 with Caddy-managed TLS",
   "main": "index.js",
   "type": "commonjs",
   "scripts": {

@@ -35,6 +35,8 @@ const DATA_DIR = path.join(ROOT, ".tmp");
 const CLOUDFLARED_BIN = path.join(DATA_DIR, "cloudflared");
 const CADDY_BIN = path.join(DATA_DIR, "caddy");
 const CADDYFILE_PATH = path.join(DATA_DIR, "Caddyfile");
+const XRAY_BIN = path.join(DATA_DIR, "xray");
+const XRAY_CONFIG = path.join(DATA_DIR, "xray.json");
 const URL_PATH = path.join(ROOT, "sub.txt");
 const ARCHIVE_URL = `https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${process.arch === "arm64" ? "arm64" : "amd64"}`;
 const EDGE_NAMES = {
@@ -107,43 +109,45 @@ function buildConfig(env, { filePath, uuid, hy2Password } = {}) {
 
   const xhttpPath = value(env, "XHTTP_PATH") || `/${clientUuid}-xhttp`;
   const certDir = path.join(fileRoot, "certificates");
-  let singBoxConfig = null;
-  let xrayConfig = null;
-  if (enableHy2) {
-    let directory;
-    try { directory = new URL(directoryUrl); } catch { throw new Error("ACME_DIRECTORY_URL must be an absolute URL"); }
-    if (directory.protocol !== "https:") throw new Error("ACME_DIRECTORY_URL must use HTTPS");
-    singBoxConfig = {
-      certificate_providers: [{
-        type: "acme", tag: "hy2-acme", domain: [certDomain], data_directory: certDir,
-        provider: directory.href, email: value(env, "ACME_EMAIL"),
-        dns01_challenge: { provider: "cloudflare", api_token: cfToken },
-      }],
-      inbounds: [{
-        type: "hysteria2", tag: "hy2-in", listen: "::", listen_port: hy2Port,
-        users: [{ name: "hy2", password }],
-        tls: { enabled: true, server_name: certDomain, alpn: ["h3"], certificate_provider: "hy2-acme" },
-      }],
-      outbounds: [{ type: "direct", tag: "direct" }],
-    };
-  }
+  const tlsDir = path.join(fileRoot, "hy2-tls");
+  let directory;
+  try { directory = new URL(directoryUrl); } catch { throw new Error("ACME_DIRECTORY_URL must be an absolute URL"); }
+  if (directory.protocol !== "https:") throw new Error("ACME_DIRECTORY_URL must use HTTPS");
+  const acmeEmail = value(env, "ACME_EMAIL");
+  if (acmeEmail && !/^[^\s@{}"]+@[^\s@{}"]+$/.test(acmeEmail)) throw new Error("Invalid ACME_EMAIL");
+  const xrayConfig = { inbounds: [], outbounds: [{ protocol: "freedom" }] };
   if (enableArgo) {
     if (!xhttpPath.startsWith("/") || /[\s?#*{}"`\\]/.test(xhttpPath)) throw new Error("XHTTP_PATH must start with / and contain no whitespace, query, fragment, wildcard, or Caddyfile delimiters");
     const argoProtocol = value(env, "ARGO_PROTOCOL", "quic").toLowerCase();
     if (argoProtocol !== "quic") throw new Error("ARGO_PROTOCOL must be quic");
     const argoConnections = Number(value(env, "ARGO_CONNECTIONS", "1"));
     if (!Number.isInteger(argoConnections) || argoConnections < 1 || argoConnections > 4) throw new Error("ARGO_CONNECTIONS must be an integer from 1 to 4");
-    xrayConfig = {
-      inbounds: [{
-        listen: "127.0.0.1", port: argoPort, protocol: "vless",
-        settings: { clients: [{ id: clientUuid }], decryption: "none" },
-        streamSettings: { network: "xhttp", security: "none", xhttpSettings: { path: xhttpPath, mode: "auto" } },
-      }],
-      outbounds: [{ protocol: "freedom" }],
-    };
+    xrayConfig.inbounds.push({
+      listen: "127.0.0.1", port: argoPort, protocol: "vless",
+      settings: { clients: [{ id: clientUuid }], decryption: "none" },
+      streamSettings: { network: "xhttp", security: "none", xhttpSettings: { path: xhttpPath, mode: "auto" } },
+    });
+  }
+  if (enableHy2) {
+    xrayConfig.inbounds.push({
+      tag: "hy2-in", listen: "::", port: hy2Port, protocol: "hysteria",
+      settings: { version: 2, users: [{ auth: password }] },
+      streamSettings: {
+        network: "hysteria", hysteriaSettings: { version: 2 }, security: "tls",
+        tlsSettings: {
+          alpn: ["h3"],
+          certificates: [{
+            certificateFile: path.join(tlsDir, "fullchain.pem"),
+            keyFile: path.join(tlsDir, "privkey.pem"),
+            oneTimeLoading: false,
+          }],
+        },
+      },
+    });
   }
   return {
-    singBoxConfig, xrayConfig, uuid: clientUuid, hy2Password: password, enableHy2, enableArgo,
+    xrayConfig, uuid: clientUuid, hy2Password: password, enableHy2, enableArgo,
+    tlsDir, acmeEmail, directoryUrl: directory.href,
     hy2Port, argoPort, argoDomain, caddyHttpsPort, certDomain, certDir, xhttpPath,
     siteDomains: [...new Set([certDomain, argoDomain].filter(Boolean))],
     siteRoot: path.resolve(ROOT, value(env, "SITE_ROOT") || value(env, "ARGO_SITE_ROOT") || "site"),
@@ -158,6 +162,8 @@ function buildCaddyfile(settings) {
     "{",
     "\tadmin off",
     "\tauto_https disable_redirects",
+    `\tacme_ca ${quote(settings.directoryUrl)}`,
+    ...(settings.acmeEmail ? [`\temail ${quote(settings.acmeEmail)}`] : []),
     "\tstorage file_system {",
     `\t\troot ${quote(settings.certDir)}`,
     "\t}",
@@ -183,40 +189,40 @@ function buildCaddyfile(settings) {
   return `${lines.join("\n")}\n`;
 }
 
-function fetchCaddyReleaseAsset() {
-  const arch = process.arch === "arm64" ? "arm64" : process.arch === "x64" ? "amd64" : "";
-  if (process.platform !== "linux" || !arch) throw new Error("Caddy 自动下载仅支持 Linux amd64/arm64");
+function fetchLatestRelease(repo) {
   return new Promise((resolve, reject) => {
-    https.get("https://api.github.com/repos/caddyserver/caddy/releases/latest", {
+    const request = https.get(`https://api.github.com/repos/${repo}/releases/latest`, {
       headers: { "User-Agent": "Argo_XHTTP_TUIC", Accept: "application/vnd.github+json" },
     }, (response) => {
       if (response.statusCode !== 200) {
         response.resume();
-        reject(new Error(`读取 Caddy GitHub Release 失败：HTTP ${response.statusCode}`));
+        reject(new Error(`读取 ${repo} GitHub Release 失败：HTTP ${response.statusCode}`));
         return;
       }
       let body = "";
       response.setEncoding("utf8");
+      response.on("error", reject);
       response.on("data", (chunk) => { body += chunk; });
       response.on("end", () => {
         try {
-          const release = JSON.parse(body);
-          const asset = release.assets.find((item) => new URL(item.browser_download_url).pathname.endsWith(`_linux_${arch}.tar.gz`));
-          if (!asset) throw new Error(`Caddy Release 未提供 Linux ${arch} 压缩包`);
-          resolve(new URL(asset.browser_download_url));
+          resolve(JSON.parse(body));
         } catch (error) { reject(error); }
       });
     }).on("error", reject);
+    request.setTimeout(20000, () => request.destroy(new Error(`查询 ${repo} 最新版超时`)));
   });
 }
 
 async function ensureCaddy() {
   if (!fs.existsSync(CADDY_BIN)) {
-    const url = await fetchCaddyReleaseAsset();
+    const arch = process.arch === "arm64" ? "arm64" : "amd64";
+    const release = await fetchLatestRelease("caddyserver/caddy");
+    const asset = release.assets.find(item => item.name.endsWith(`_linux_${arch}.tar.gz`));
+    if (!asset) throw new Error(`Caddy Release 未提供 Linux ${arch} 压缩包`);
     const archive = `${CADDY_BIN}.tar.gz`;
     try {
-      await download(url, archive);
-      execFileSync("tar", ["-xzf", archive, "-C", DATA_DIR, "caddy"], { stdio: "ignore" });
+      await download(asset.browser_download_url, archive);
+      execFileSync("tar", ["--no-same-owner", "-xzf", archive, "-C", DATA_DIR, "caddy"], { stdio: "ignore" });
       fs.chmodSync(CADDY_BIN, 0o700);
     } finally {
       fs.rmSync(archive, { force: true });
@@ -309,45 +315,118 @@ async function download(url, target, sha256, remaining = 8) {
   }
 }
 
-function coreSpecs(settings, arch = process.arch) {
-  const arm = arch === "arm64";
-  const singRelease = `sing-box-1.14.9-linux-${arm ? "arm64" : "amd64"}`;
-  const specs = [];
-  if (settings.enableHy2) specs.push({
-    name: "sing-box", config: settings.singBoxConfig,
-    url: `https://github.com/SagerNet/sing-box/releases/download/v1.14.9/${singRelease}.tar.gz`,
-    sha256: arm ? "4b5430e10694163a03abe0781213a4e1d9120394c21b65edcd6337d1b3a0d505" : "24cadd90f6907ea0c5786a7dd61a3bfc1aa6b6fd0c4455fcf8737b57f6018f33",
-    member: `${singRelease}/sing-box`, check: ["check", "-c"],
-  });
-  if (settings.enableArgo) specs.push({
-    name: "xray", config: settings.xrayConfig,
-    url: `https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-${arm ? "arm64-v8a" : "64"}.zip`,
-    sha256: arm ? "64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be" : "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82",
-    member: "xray", check: ["run", "-test", "-c"],
-  });
-  return specs;
+function xrayRelease(release, arch = process.arch) {
+  const name = arch === "arm64" ? "Xray-linux-arm64-v8a.zip" : "Xray-linux-64.zip";
+  const asset = release.assets.find(item => item.name === name);
+  if (!asset || release.draft || release.prerelease || !release.tag_name) throw new Error(`Xray 正式版中找不到 ${name}`);
+  const digest = /^sha256:([a-f0-9]{64})$/i.exec(asset.digest);
+  if (!digest) throw new Error(`${name} 缺少有效的 SHA-256 摘要`);
+  const url = new URL(asset.browser_download_url);
+  if (url.origin !== "https://github.com" || !url.pathname.startsWith("/XTLS/Xray-core/releases/download/")) {
+    throw new Error("Xray 下载地址无效");
+  }
+  return { url: url.href, version: release.tag_name.replace(/^v/, ""), sha256: digest[1].toLowerCase() };
 }
 
-async function prepareCore(spec, env) {
-  const bin = path.join(DATA_DIR, spec.name);
-  if (!fs.existsSync(bin)) {
-    log(`[下载] ${spec.name}`);
-    const temp = fs.mkdtempSync(path.join(DATA_DIR, `${spec.name}-`));
-    const archive = path.join(temp, path.basename(spec.url));
+function xrayVersion(bin, env) {
+  const output = execFileSync(bin, ["version"], { encoding: "utf8", timeout: 10000, env });
+  const version = /^Xray\s+(\S+)/m.exec(output)?.[1];
+  if (!version) throw new Error("无法识别 Xray 版本");
+  return version;
+}
+
+async function ensureXray(env) {
+  let installed;
+  if (fs.existsSync(XRAY_BIN)) {
+    fs.chmodSync(XRAY_BIN, 0o700);
+    try { installed = xrayVersion(XRAY_BIN, env); }
+    catch { log("[Xray] 本地程序不可用，尝试重新下载"); }
+  }
+  try {
+    const { url, sha256, version } = xrayRelease(await fetchLatestRelease("XTLS/Xray-core"));
+    if (installed === version) {
+      log(`[Xray] 已是最新正式版 ${version}`);
+      return;
+    }
+    log(`[下载] Xray ${version}`);
+    const temp = fs.mkdtempSync(path.join(DATA_DIR, "xray-"));
+    const archive = path.join(temp, "xray.zip");
     try {
-      await download(spec.url, archive, spec.sha256);
-      if (archive.endsWith(".zip")) execFileSync("unzip", ["-q", archive, spec.member, "-d", temp]);
-      else execFileSync("tar", ["-xzf", archive, "-C", temp, spec.member]);
-      fs.renameSync(path.join(temp, spec.member), bin);
+      await download(url, archive, sha256);
+      execFileSync("unzip", ["-q", archive, "xray", "-d", temp]);
+      const candidate = path.join(temp, "xray");
+      fs.chmodSync(candidate, 0o700);
+      if (xrayVersion(candidate, env) !== version) throw new Error("Xray 版本与发布记录不符");
+      fs.renameSync(candidate, XRAY_BIN);
     } finally {
       fs.rmSync(temp, { recursive: true, force: true });
     }
+  } catch (error) {
+    if (!installed) throw error;
+    log(`[Xray] 更新失败，继续使用本地 ${installed}：${error.message}`);
   }
-  fs.chmodSync(bin, 0o700);
-  const configPath = `${bin}.json`;
-  writePrivate(configPath, `${JSON.stringify(spec.config, null, 2)}\n`);
-  execFileSync(bin, [...spec.check, configPath], { stdio: "inherit", timeout: 30000, env });
-  return { bin, args: ["run", "-c", configPath], env };
+}
+
+function checkXray(config, env) {
+  const temp = path.join(DATA_DIR, "xray.part.json");
+  try {
+    writePrivate(temp, `${JSON.stringify(config, null, 2)}\n`);
+    execFileSync(XRAY_BIN, ["run", "-test", "-c", temp], { stdio: "inherit", timeout: 30000, env });
+    fs.renameSync(temp, XRAY_CONFIG);
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
+}
+
+function findCertificate(dir, domain, now = Date.now()) {
+  let best;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const file = path.join(dir, entry.name);
+    let candidate;
+    if (entry.isDirectory()) {
+      candidate = findCertificate(file, domain, now);
+    } else if (entry.isFile() && entry.name === `${domain}.crt`) {
+      try {
+        const chain = fs.readFileSync(file);
+        const cert = new crypto.X509Certificate(chain);
+        const expires = Date.parse(cert.validTo);
+        if (Date.parse(cert.validFrom) > now || expires <= now || !cert.checkHost(domain)) continue;
+        const key = fs.readFileSync(path.join(dir, `${domain}.key`));
+        if (!cert.checkPrivateKey(crypto.createPrivateKey(key))) continue;
+        candidate = { chain, key, expires };
+      } catch (error) {
+        // Caddy may still be writing one half of a new pair.
+        if (error.code === "EACCES" || error.code === "EPERM") throw error;
+      }
+    }
+    if (candidate && (!best || candidate.expires > best.expires)) best = candidate;
+  }
+  return best;
+}
+
+function syncCertificate({ certDir, certDomain, tlsDir }) {
+  const pair = findCertificate(certDir, certDomain);
+  if (!pair) return false;
+  let current;
+  try {
+    current = fs.readlinkSync(tlsDir);
+    if (fs.readFileSync(path.join(tlsDir, "fullchain.pem")).equals(pair.chain) &&
+        fs.readFileSync(path.join(tlsDir, "privkey.pem")).equals(pair.key)) return true;
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+
+  // Publish a complete pair with one rename. Xray always reads the same two paths.
+  const next = current === "hy2-tls-a" ? "hy2-tls-b" : "hy2-tls-a";
+  const dir = path.join(path.dirname(tlsDir), next);
+  ensurePrivateDir(dir);
+  writePrivate(path.join(dir, "fullchain.pem"), pair.chain);
+  writePrivate(path.join(dir, "privkey.pem"), pair.key);
+  fs.rmSync(`${tlsDir}.next`, { force: true });
+  fs.symlinkSync(next, `${tlsDir}.next`);
+  fs.renameSync(`${tlsDir}.next`, tlsDir);
+  log(`[证书] 已同步 ${certDomain}，有效期至 ${new Date(pair.expires).toISOString()}`);
+  return true;
 }
 
 function scheduleRetry(callback, delay, label) {
@@ -387,14 +466,51 @@ function startService(service) {
   const child = spawn(bin, args, {
     stdio: lines ? ["ignore", "ignore", "pipe"] : ["ignore", "inherit", "inherit"], env,
   });
+  service.child = child;
   children.add(child);
   attachLogs(child, name, { lines });
   child.once("close", (code, signal) => {
     children.delete(child);
+    service.child = null;
     if (stopping) return;
+    if (service.reloading) {
+      service.reloading = false;
+      startService(service);
+      return;
+    }
     log(`[警告] ${name} 已退出（code=${code}, signal=${signal}），3 秒后重启`);
     scheduleRetry(() => startService(service), 3000, name);
   });
+}
+
+function watchCertificate(settings, service, active) {
+  let attempts = 0;
+  function refresh() {
+    if (stopping) return;
+    try {
+      if (syncCertificate(settings)) {
+        if (!active) {
+          checkXray(settings.xrayConfig, service.env);
+          if (service.child) {
+            service.reloading = true;
+            service.child.kill("SIGTERM");
+          } else if (!settings.enableArgo) {
+            startService(service);
+          }
+          // A crashed XHTTP process already has a retry scheduled with the new config.
+          active = true;
+          log(`[Xray] 已启用 Hysteria2 UDP ${settings.hy2Port}`);
+        }
+        attempts = 0;
+      } else if (attempts++ % 12 === 0) {
+        log(`[证书] 等待 Caddy 为 ${settings.certDomain} 生成有效证书与私钥`);
+      }
+    } catch (error) {
+      log(`[证书] ${error.message}，稍后重试`);
+    }
+    scheduleRetry(refresh, active ? 60000 : 5000, "证书");
+  }
+  scheduleRetry(refresh, active ? 60000 : 5000, "证书");
 }
 
 function spawnTunnel(settings, env) {
@@ -469,15 +585,24 @@ async function main() {
   const caddyEnv = { ...env, CADDY_CF_API_TOKEN: value(input, "CF_API_TOKEN") };
   ensurePrivateDir(DATA_DIR);
   ensurePrivateDir(settings.certDir);
-  const services = [];
-  for (const spec of coreSpecs(settings)) services.push(await prepareCore(spec, env));
+  await ensureXray(env);
   if (settings.enableArgo && !fs.existsSync(CLOUDFLARED_BIN)) await download(ARCHIVE_URL, CLOUDFLARED_BIN);
   const publicIp = settings.enableHy2 ? value(input, "SERVER_IP") || await fetchPublicIp(settings.certDomain) : "";
   const links = buildLinks(settings, publicIp, value(input, "CFIP"), parsePort(input.CFPORT, "CFPORT"));
 
   await ensureCaddy();
   checkCaddy(settings, caddyEnv);
-  if (settings.enableHy2) log(`[sing-box] Hysteria2 UDP ${settings.hy2Port}；ACME DNS-01：${settings.certDomain}`);
+  const xray = { bin: XRAY_BIN, args: ["run", "-c", XRAY_CONFIG], env };
+  const ready = !settings.enableHy2 || syncCertificate(settings);
+  if (ready) {
+    checkXray(settings.xrayConfig, env);
+  } else if (settings.enableArgo) {
+    const { inbounds, outbounds } = settings.xrayConfig;
+    checkXray({ inbounds: inbounds.filter(inbound => inbound.protocol === "vless"), outbounds }, env);
+  }
+  if (settings.enableHy2) {
+    log(ready ? `[Xray] Hysteria2 UDP ${settings.hy2Port}` : `[证书] 等待 Caddy 签发 ${settings.certDomain}，暂缓启动 Hysteria2`);
+  }
   if (settings.enableArgo) log(`[Xray] VLESS + XHTTP 回源 127.0.0.1:${settings.argoPort}`);
   log(`[Caddy] HTTPS https://${settings.siteDomains[0]}:${settings.caddyHttpsPort}（HTTP/1.1、HTTP/2 TCP）；目录 ${settings.siteRoot}`);
   if (settings.enableArgo) {
@@ -488,13 +613,14 @@ async function main() {
 
   process.on("SIGINT", () => { void shutdown("SIGINT"); });
   process.on("SIGTERM", () => { void shutdown("SIGTERM"); });
-  for (const service of services) startService(service);
   startService({ bin: CADDY_BIN, args: ["run", "--config", CADDYFILE_PATH, "--adapter", "caddyfile"], env: caddyEnv });
+  if (ready || settings.enableArgo) startService(xray);
+  if (settings.enableHy2) watchCertificate(settings, xray, ready);
   if (settings.enableArgo) spawnTunnel(settings, env);
   process.stdin.resume();
 }
 
-module.exports = { buildConfig, buildLinks, buildCaddyfile, coreSpecs, parsePort, validUuid, getIdentity, genUuid, genPassword };
+module.exports = { buildConfig, buildLinks, buildCaddyfile, xrayRelease, syncCertificate, parsePort, validUuid, getIdentity, genUuid, genPassword };
 
 if (require.main === module) {
   main().catch((error) => {
