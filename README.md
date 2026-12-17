@@ -1,3 +1,7 @@
+## QuicFuscate
+
+`QuicFuscat/` 提供官方发行包下载、Caddy 自动证书和高丢包线路默认配置，部署条件及必填参数见 `QuicFuscat/README.md`。
+
 ## 1. ✔ 最新xHTTP版Argo+TUIC方案：xHTTP抗封锁升级、H3(UDP)告别晚高峰龟速：
 
 * **xHTTP(h3)Argo隧道**：固定使用QUIC隧道；Cloudflare CDN边缘节点可见。
