@@ -1,16 +1,13 @@
 {
-  "name": "argo-xhttp-hysteria2",
+  "name": "argo-xhttp-tuic",
   "version": "1.0.0",
   "private": true,
-  "description": "Xray VLESS over Argo XHTTP and Hysteria2 with Caddy-managed TLS",
-  "main": "index.js",
+  "description": "Argo XHTTP with Shoes, TUIC v5 with iWay and automatic TLS with Ferron",
   "type": "commonjs",
+  "main": "index.js",
   "scripts": {
     "start": "node index.js",
     "test": "node --test config.test.js"
   },
-  "engines": {
-    "node": ">=18"
-  },
-  "dependencies": {}
+  "engines": { "node": ">=18" }
 }

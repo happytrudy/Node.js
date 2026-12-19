@@ -2,293 +2,249 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
-const os = require("node:os");
+const net = require("node:net");
 const crypto = require("node:crypto");
 const https = require("node:https");
-const readline = require("node:readline");
 const { pipeline } = require("node:stream/promises");
+const { setTimeout: sleep } = require("node:timers/promises");
 const { spawn, execFileSync } = require("node:child_process");
 
-const DEFAULTS = {
-  HY2_PORT: "",
-  HY2_PASSWORD: "",
-  CERT_DOMAIN: "",
+// 必填参数。环境变量优先。两组协议至少启用一组，双协议填齐五项。
+const REQUIRED = {
+  // 所有模式必填。Ferron 用于 DNS-01 的 Cloudflare 令牌，需相关区域的 Zone:Read 和 DNS:Edit。
   CF_API_TOKEN: "",
-  ACME_EMAIL: "",
-  ACME_DIRECTORY_URL: "https://acme-v02.api.letsencrypt.org/directory",
+  // TUIC 必填。服务器开放的 UDP 端口，留空或 0 关闭 TUIC。
+  TUIC_PORT: "",
+  // TUIC 必填。直连域名，DNS 指向服务器，关闭 Cloudflare 代理。
+  CERT_DOMAIN: "",
+  // Argo 必填。固定隧道的公开域名，与 ARGO_AUTH 同时留空可关闭 XHTTP。
   ARGO_DOMAIN: "",
+  // Argo 必填。Cloudflare Tunnel 的运行令牌，与 DNS 令牌不同。
   ARGO_AUTH: "",
-  ARGO_PROTOCOL: "quic",
-  ARGO_CONNECTIONS: "1",
+};
+
+// 非必填参数。留空使用默认值。自动生成的凭据保存在 .tmp/identity.json。
+const OPTIONAL = {
+  // VLESS 与 TUIC 共用的 UUID v4，留空随机生成。
   UUID: "",
-  XHTTP_PORT: "8001",
-  XHTTP_PATH: "",
-  CADDY_HTTPS_PORT: "",
-  SITE_ROOT: "site",
-  CFIP: "www.teamviewer.com",
-  CFPORT: "443",
+  // TUIC v5 密码，留空生成 32 位随机字符串。
+  TUIC_PASSWORD: "",
+  // TUIC 客户端直连地址，可填 IP 或域名，默认使用 CERT_DOMAIN，避免依赖公网 IP 查询服务。
   SERVER_IP: "",
+  // TUIC 握手、认证和目标 TCP 连接的超时秒数，给高延迟与重传留出时间。
+  TUIC_TIMEOUT: "20",
+  // TUIC UDP 会话空闲超时秒数，减少短暂断流造成的会话重建。
+  TUIC_SESSION_TIMEOUT: "90",
+  // TUIC 客户端 UDP 转发模式。quic 使用可靠流，实时语音或游戏可改为 native 降低等待。
+  TUIC_UDP_MODE: "quic",
+
+  // 隧道协议 auto、quic 或 http2。auto 允许 UDP 不可用时回退到 HTTP/2。
+  ARGO_PROTOCOL: "auto",
+  // 隧道冗余连接数 1–4，默认 4，低内存机器可降至 2。
+  ARGO_CONNECTIONS: "4",
+  // 隧道连接重试次数 1–30，短时波动先由 cloudflared 内部处理。
+  ARGO_RETRIES: "8",
+  // Shoes 仅监听本机的 TCP 端口，不能与 Ferron 的 HTTPS 端口相同。
+  XHTTP_PORT: "8001",
+  // XHTTP 请求路径，默认 /<UUID>-xhttp，可填写 /api/data 等固定路径。
+  XHTTP_PATH: "",
+  // XHTTP 客户端模式，默认 packet-up 分段上传，也支持 auto 和 stream-up。
+  XHTTP_MODE: "packet-up",
+  // XHTTP 会话建立超时秒数，允许上下行在弱网中错峰到达。
+  XHTTP_SETUP_TIMEOUT: "90",
+  // XHTTP 上传无进展超时秒数，持续有数据传输时会重置。
+  XHTTP_PACKET_TIMEOUT: "300",
+  // Shoes 所有会话的应用层缓冲上限，单位 MiB，不含底层网络缓冲。
+  XHTTP_BUFFER_MB: "64",
+  // XHTTP 客户端连接的 Cloudflare 地址，默认 ARGO_DOMAIN，也可填指定 IP 或域名。
+  CFIP: "",
+  // Cloudflare 边缘 HTTPS 端口。
+  CFPORT: "443",
+
+  // Ferron 的 HTTPS TCP 端口，默认跟随 TUIC_PORT，仅 Argo 时默认 443。
+  FERRON_HTTPS_PORT: "",
+  // ACME 联系邮箱，可留空。
+  ACME_EMAIL: "",
+  // ACME 服务地址，默认使用 Let's Encrypt 正式环境。
+  ACME_DIRECTORY_URL: "https://acme-v02.api.letsencrypt.org/directory",
+  // 公开静态目录，相对路径以 index.js 所在目录为准。只放允许公开的文件。
+  SITE_ROOT: "site",
 };
 
-const ROOT = __dirname;
-const DATA_DIR = path.join(ROOT, ".tmp");
-const CLOUDFLARED_BIN = path.join(DATA_DIR, "cloudflared");
-const CADDY_BIN = path.join(DATA_DIR, "caddy");
-const CADDYFILE_PATH = path.join(DATA_DIR, "Caddyfile");
-const XRAY_BIN = path.join(DATA_DIR, "xray");
-const XRAY_CONFIG = path.join(DATA_DIR, "xray.json");
-const URL_PATH = path.join(ROOT, "sub.txt");
-const ARCHIVE_URL = `https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${process.arch === "arm64" ? "arm64" : "amd64"}`;
-const EDGE_NAMES = {
-  HKG: "香港", TPE: "台湾", NRT: "东京", HND: "东京", KIX: "大阪", ICN: "韩国",
-  SIN: "新加坡", BKK: "泰国", MNL: "菲律宾", SGN: "越南", LAX: "洛杉矶",
-  DFW: "达拉斯", SJC: "圣何塞", SEA: "西雅图", JFK: "纽约", ORD: "芝加哥",
-  LHR: "伦敦", FRA: "法兰克福", CDG: "巴黎", AMS: "阿姆斯特丹", HEL: "赫尔辛基",
-};
+const DATA = path.join(__dirname, ".tmp");
+const privateFile = (name) => path.join(DATA, name);
+const quote = JSON.stringify;
 
-const log = (message) => process.stdout.write(`${message}\n`);
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-let stopping = false;
-const children = new Set();
-const retryTimers = new Set();
-
-function value(env, name, fallback = "") {
-  return String(env[name] ?? fallback).trim();
-}
-
-function parsePort(raw, name, { optional = false } = {}) {
-  const input = String(raw ?? "").trim();
-  if (optional && (input === "" || input === "0")) return null;
-  if (!/^\d+$/.test(input)) throw new Error(`${name} must be an integer port`);
-  const port = Number(input);
-  if (port < 1 || port > 65535) throw new Error(`${name} must be between 1 and 65535`);
-  return port;
-}
-
-function validateDnsName(host, name) {
-  if (!host || host.length > 253 || host.startsWith("*.") || host.endsWith(".")) {
-    throw new Error(`${name} must be a concrete DNS hostname`);
+function writePrivate(file, content) {
+  const temp = `${file}.${process.pid}.part`;
+  try {
+    fs.writeFileSync(temp, content, { flag: "wx", mode: 0o600 });
+    fs.renameSync(temp, file);
+  } finally {
+    fs.rmSync(temp, { force: true });
   }
-  const labels = host.toLowerCase().split(".");
-  if (labels.length < 2 || labels.some((label) =>
-    label.length < 1 || label.length > 63 || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label))) {
-    throw new Error(`${name} must be a valid DNS hostname`);
-  }
-  return host.toLowerCase();
 }
 
-function validUuid(uuid) {
-  return /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(uuid);
+function randomIdentity() {
+  return { uuid: crypto.randomUUID(), password: crypto.randomBytes(24).toString("base64url") };
 }
 
-function buildConfig(env, { filePath, uuid, hy2Password } = {}) {
-  const fileRoot = path.resolve(filePath || value(env, "FILE_PATH", ".tmp"));
-  const cfToken = value(env, "CF_API_TOKEN");
-  const directoryUrl = value(env, "ACME_DIRECTORY_URL", DEFAULTS.ACME_DIRECTORY_URL);
-  const hy2Port = parsePort(value(env, "HY2_PORT"), "HY2_PORT", { optional: true });
-  const argoPort = parsePort(value(env, "XHTTP_PORT", value(env, "ARGO_PORT", "8001")), "XHTTP_PORT");
-  const caddyHttpsPort = parsePort(value(env, "CADDY_HTTPS_PORT") || hy2Port || "443", "CADDY_HTTPS_PORT");
-  const argoDomain = value(env, "ARGO_DOMAIN").toLowerCase();
-  const argoToken = value(env, "ARGO_AUTH");
-  if (Boolean(argoDomain) !== Boolean(argoToken)) throw new Error("ARGO_DOMAIN and ARGO_AUTH must be set together");
-  const enableHy2 = hy2Port !== null;
-  const enableArgo = Boolean(argoDomain && argoToken);
-  if (!enableHy2 && !enableArgo) throw new Error("Set HY2_PORT and/or both ARGO_DOMAIN and ARGO_AUTH");
-  if (enableArgo && caddyHttpsPort === argoPort) {
-    throw new Error("CADDY_HTTPS_PORT is the Caddy HTTPS listener and XHTTP_PORT is the Xray backend. They must use different TCP ports.");
+function loadIdentity(file) {
+  if (fs.existsSync(file)) {
+    const data = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (typeof data?.uuid !== "string" || !data.uuid || typeof data.password !== "string" || !data.password) throw new Error("identity.json 不完整，请检查持久化目录");
+    return data;
   }
-  if (!cfToken) throw new Error("DNS-01 requires CF_API_TOKEN with Zone:Read and DNS:Edit permissions");
-  if (enableArgo) validateDnsName(argoDomain, "ARGO_DOMAIN");
-  const certDomain = enableHy2 ? validateDnsName(value(env, "CERT_DOMAIN"), "CERT_DOMAIN") : "";
-
-  let clientUuid = uuid || value(env, "UUID") || crypto.randomUUID();
-  if (!validUuid(clientUuid)) throw new Error("UUID must be a valid UUID v4");
-  clientUuid = clientUuid.toLowerCase();
-  const password = hy2Password || value(env, "HY2_PASSWORD") || crypto.randomBytes(24).toString("base64url");
-  if (enableHy2 && /[\r\n]/.test(password)) throw new Error("HY2_PASSWORD must not contain newlines");
-
-  const xhttpPath = value(env, "XHTTP_PATH") || `/${clientUuid}-xhttp`;
-  const certDir = path.join(fileRoot, "certificates");
-  const tlsDir = path.join(fileRoot, "hy2-tls");
-  let directory;
-  try { directory = new URL(directoryUrl); } catch { throw new Error("ACME_DIRECTORY_URL must be an absolute URL"); }
-  if (directory.protocol !== "https:") throw new Error("ACME_DIRECTORY_URL must use HTTPS");
-  const acmeEmail = value(env, "ACME_EMAIL");
-  if (acmeEmail && !/^[^\s@{}"]+@[^\s@{}"]+$/.test(acmeEmail)) throw new Error("Invalid ACME_EMAIL");
-  const xrayConfig = { inbounds: [], outbounds: [{ protocol: "freedom" }] };
-  if (enableArgo) {
-    if (!xhttpPath.startsWith("/") || /[\s?#*{}"`\\]/.test(xhttpPath)) throw new Error("XHTTP_PATH must start with / and contain no whitespace, query, fragment, wildcard, or Caddyfile delimiters");
-    const argoProtocol = value(env, "ARGO_PROTOCOL", "quic").toLowerCase();
-    if (argoProtocol !== "quic") throw new Error("ARGO_PROTOCOL must be quic");
-    const argoConnections = Number(value(env, "ARGO_CONNECTIONS", "1"));
-    if (!Number.isInteger(argoConnections) || argoConnections < 1 || argoConnections > 4) throw new Error("ARGO_CONNECTIONS must be an integer from 1 to 4");
-    xrayConfig.inbounds.push({
-      listen: "127.0.0.1", port: argoPort, protocol: "vless",
-      settings: { clients: [{ id: clientUuid }], decryption: "none" },
-      streamSettings: { network: "xhttp", security: "none", xhttpSettings: { path: xhttpPath, mode: "auto" } },
-    });
-  }
-  if (enableHy2) {
-    xrayConfig.inbounds.push({
-      tag: "hy2-in", listen: "::", port: hy2Port, protocol: "hysteria",
-      settings: { version: 2, users: [{ auth: password }] },
-      streamSettings: {
-        network: "hysteria", hysteriaSettings: { version: 2 }, security: "tls",
-        tlsSettings: {
-          alpn: ["h3"],
-          certificates: [{
-            certificateFile: path.join(tlsDir, "fullchain.pem"),
-            keyFile: path.join(tlsDir, "privkey.pem"),
-            oneTimeLoading: false,
-          }],
-        },
-      },
-    });
-  }
-  return {
-    xrayConfig, uuid: clientUuid, hy2Password: password, enableHy2, enableArgo,
-    tlsDir, acmeEmail, directoryUrl: directory.href,
-    hy2Port, argoPort, argoDomain, caddyHttpsPort, certDomain, certDir, xhttpPath,
-    siteDomains: [...new Set([certDomain, argoDomain].filter(Boolean))],
-    siteRoot: path.resolve(ROOT, value(env, "SITE_ROOT") || value(env, "ARGO_SITE_ROOT") || "site"),
-    argoToken, argoProtocol: value(env, "ARGO_PROTOCOL", "quic").toLowerCase(),
-    argoConnections: Number(value(env, "ARGO_CONNECTIONS", "1")),
-  };
+  const data = randomIdentity();
+  writePrivate(file, quote(data) + "\n");
+  return data;
 }
 
-function buildCaddyfile(settings) {
-  const quote = (input) => JSON.stringify(String(input));
-  const lines = [
-    "{",
-    "\tadmin off",
-    "\tauto_https disable_redirects",
-    `\tacme_ca ${quote(settings.directoryUrl)}`,
-    ...(settings.acmeEmail ? [`\temail ${quote(settings.acmeEmail)}`] : []),
-    "\tstorage file_system {",
-    `\t\troot ${quote(settings.certDir)}`,
-    "\t}",
-    "\tacme_dns cloudflare {env.CADDY_CF_API_TOKEN}",
-    "\tservers {",
-    "\t\tprotocols h1 h2",
-    "\t}",
-    "}",
-    `${settings.siteDomains.map((domain) => `https://${domain}:${settings.caddyHttpsPort}`).join(", ")} {`,
-  ];
-  if (settings.enableArgo) {
-    const basePath = settings.xhttpPath.replace(/\/+$/, "");
-    lines.push(
-      `\t@xhttp path ${quote(settings.xhttpPath)} ${quote(`${basePath}/*`)}`,
-      "\thandle @xhttp {",
-      `\t\treverse_proxy 127.0.0.1:${settings.argoPort} {`,
-      "\t\t\tflush_interval -1",
-      "\t\t}",
-      "\t}",
-    );
+function hostname(raw, name, allowIP = false) {
+  const host = raw.toLowerCase();
+  if (allowIP && !host.includes("%") && /^\[.*\]$/.test(host) && net.isIPv6(host.slice(1, -1))) return host.slice(1, -1);
+  if (allowIP && net.isIP(host) && !host.includes("%")) return host;
+  if (host.length > 253 || !host.includes(".") || /^[\d.]+$/.test(host) ||
+      host.split(".").some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) {
+    throw new Error(`${name} 需要有效域名${allowIP ? "或 IP 地址" : ""}`);
   }
-  lines.push("\thandle {", `\t\troot * ${quote(settings.siteRoot)}`, "\t\tfile_server", "\t}", "}");
-  return `${lines.join("\n")}\n`;
+  return host;
 }
 
-function fetchLatestRelease(repo) {
-  return new Promise((resolve, reject) => {
-    const request = https.get(`https://api.github.com/repos/${repo}/releases/latest`, {
-      headers: { "User-Agent": "Argo_XHTTP_TUIC", Accept: "application/vnd.github+json" },
-    }, (response) => {
-      if (response.statusCode !== 200) {
-        response.resume();
-        reject(new Error(`读取 ${repo} GitHub Release 失败：HTTP ${response.statusCode}`));
-        return;
-      }
-      let body = "";
-      response.setEncoding("utf8");
-      response.on("error", reject);
-      response.on("data", (chunk) => { body += chunk; });
-      response.on("end", () => {
-        try {
-          resolve(JSON.parse(body));
-        } catch (error) { reject(error); }
-      });
-    }).on("error", reject);
-    request.setTimeout(20000, () => request.destroy(new Error(`查询 ${repo} 最新版超时`)));
-  });
-}
-
-async function ensureCaddy() {
-  if (!fs.existsSync(CADDY_BIN)) {
-    const arch = process.arch === "arm64" ? "arm64" : "amd64";
-    const release = await fetchLatestRelease("caddyserver/caddy");
-    const asset = release.assets.find(item => item.name.endsWith(`_linux_${arch}.tar.gz`));
-    if (!asset) throw new Error(`Caddy Release 未提供 Linux ${arch} 压缩包`);
-    const archive = `${CADDY_BIN}.tar.gz`;
-    try {
-      await download(asset.browser_download_url, archive);
-      execFileSync("tar", ["--no-same-owner", "-xzf", archive, "-C", DATA_DIR, "caddy"], { stdio: "ignore" });
-      fs.chmodSync(CADDY_BIN, 0o700);
-    } finally {
-      fs.rmSync(archive, { force: true });
+function buildConfig(env, identity = randomIdentity(), dir = DATA) {
+  const value = key => String(env[key] ?? "").trim() || OPTIONAL[key] || "";
+  function number(key, min = 1, max = 65535) {
+    const raw = value(key);
+    if (!/^\d+$/.test(raw) || +raw < min || +raw > max) throw new Error(`${key} 应为 ${min}–${max} 的整数`);
+    return Number(raw);
+  }
+  function choice(key, choices) {
+    const v = value(key).toLowerCase();
+    if (!choices.includes(v)) throw new Error(`${key} 仅支持 ${choices.join("、")}`);
+    return v;
+  }
+  const tuic = !!value("TUIC_PORT") && value("TUIC_PORT") !== "0";
+  const argo = !!value("ARGO_DOMAIN");
+  if (argo !== !!value("ARGO_AUTH")) throw new Error("ARGO_DOMAIN 与 ARGO_AUTH 必须同时填写");
+  if (!tuic && !argo) throw new Error("至少启用 TUIC_PORT 或 ARGO_DOMAIN 与 ARGO_AUTH");
+  if (!value("CF_API_TOKEN")) throw new Error("Ferron DNS-01 需要 CF_API_TOKEN");
+  const uuid = (value("UUID") || identity.uuid).toLowerCase();
+  if (!/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/.test(uuid)) {
+    throw new Error("UUID 必须是 UUID v4");
+  }
+  const email = value("ACME_EMAIL");
+  if (email && !/^[^\s@{}"]+@[^\s@{}"]+$/.test(email)) throw new Error("ACME_EMAIL 格式错误");
+  const directory = value("ACME_DIRECTORY_URL");
+  if (!/^https:\/\/[^{}\s"]+$/i.test(directory) || !validUrl(directory)) {
+    throw new Error("ACME_DIRECTORY_URL 需要有效的 HTTPS 地址");
+  }
+  const site = path.resolve(__dirname, value("SITE_ROOT"));
+  if (/[{}\x00-\x1f]/.test(site + dir)) throw new Error("SITE_ROOT 或项目路径包含不支持的字符");
+  const config = { uuid, site, email, directory, dir };
+  if (tuic) {
+    const domain = hostname(value("CERT_DOMAIN"), "CERT_DOMAIN");
+    const password = value("TUIC_PASSWORD") || identity.password;
+    if (/[\x00-\x1f\x7f]/.test(password)) throw new Error("TUIC_PASSWORD 不能含控制字符");
+    config.tuic = {
+      domain, port: number("TUIC_PORT"), password,
+      host: hostname(value("SERVER_IP") || domain, "SERVER_IP", true),
+      timeout: number("TUIC_TIMEOUT", 1, 120), session: number("TUIC_SESSION_TIMEOUT", 10, 3600),
+      udpMode: choice("TUIC_UDP_MODE", ["quic", "native"]),
+      cert: path.join(dir, domain + ".crt"), key: path.join(dir, domain + ".key"),
+    };
+  }
+  config.httpsPort = value("FERRON_HTTPS_PORT") ? number("FERRON_HTTPS_PORT") : config.tuic?.port || 443;
+  if (argo) {
+    const domain = hostname(value("ARGO_DOMAIN"), "ARGO_DOMAIN");
+    const route = (value("XHTTP_PATH") || `/${uuid}-xhttp`).replace(/\/$/, "");
+    if (!/^\/[a-zA-Z0-9._~/-]+$/.test(route) || route.slice(1).split("/").some(s => !s || s === "." || s === "..")) {
+      throw new Error("XHTTP_PATH 需要有效的非根路径，例如 /api/data");
     }
+    config.argo = {
+      domain, route, port: number("XHTTP_PORT"),
+      host: hostname(value("CFIP") || domain, "CFIP", true), edgePort: number("CFPORT"),
+      protocol: choice("ARGO_PROTOCOL", ["auto", "quic", "http2"]),
+      connections: number("ARGO_CONNECTIONS", 1, 4), retries: number("ARGO_RETRIES", 1, 30),
+      mode: choice("XHTTP_MODE", ["auto", "packet-up", "stream-up"]),
+      setup: number("XHTTP_SETUP_TIMEOUT", 5, 600), packet: number("XHTTP_PACKET_TIMEOUT", 10, 1800),
+      buffer: number("XHTTP_BUFFER_MB", 8, 2048) * 1024 * 1024,
+    };
+    if (config.argo.port === config.httpsPort) throw new Error("XHTTP_PORT 不能与 FERRON_HTTPS_PORT 相同");
   }
-  const modules = execFileSync(CADDY_BIN, ["list-modules"], { encoding: "utf8" });
-  if (!modules.split(/\r?\n/).includes("dns.providers.cloudflare")) {
-    log("为 Caddy 安装 Cloudflare DNS-01 模块...");
-    execFileSync(CADDY_BIN, ["add-package", "github.com/caddy-dns/cloudflare"], {
-      stdio: "inherit", timeout: 10 * 60 * 1000,
-    });
-  }
+  return config;
 }
 
-function checkCaddy(settings, env) {
-  const caddyfile = buildCaddyfile(settings);
-  writePrivate(CADDYFILE_PATH, caddyfile);
-  execFileSync(CADDY_BIN, ["validate", "--config", CADDYFILE_PATH, "--adapter", "caddyfile"], {
-    stdio: "inherit", timeout: 30000,
-    env,
+function validUrl(raw) {
+  try { return new URL(raw).protocol === "https:"; } catch { return false; }
+}
+
+// 固定经过联调的官方 Release，分别校验压缩包与解压后的程序。cloudflared 为无 libc 依赖的静态 Go 程序。
+const RELEASES = {
+  shoes: {
+    x64: {
+      url: "https://github.com/cfal/shoes/releases/download/v0.3.8/shoes-x86_64-unknown-linux-musl.tar.gz",
+      archive: "83a31e39a622b0a28d74b8c73488bb8aa42b1758251b355685f65c80f484e5a6",
+      binary: "e075705f17f9fb553d1304a727c8f0aeabc9f810d29be778105cba7e53573eda",
+    },
+    arm64: {
+      url: "https://github.com/cfal/shoes/releases/download/v0.3.8/shoes-aarch64-unknown-linux-musl.tar.gz",
+      archive: "e394e1f447102935a286ab8616970f762a9cd53ee816033e0e151cb7788aca55",
+      binary: "3b5a6c7c6a89dded7b4aed52d0f4250615ff5a6f233e397c890fab617f877b42",
+    },
+  },
+  iway: {
+    x64: {
+      url: "https://github.com/iwayproxy/iway/releases/download/v4.1.5/iway-x86_64-unknown-linux-musl-v4.1.5.tar.gz",
+      archive: "888d550830d3338445dafad3a08e69ae21d4e0c7dadee0adc20658a92d8de291",
+      binary: "a5afd2796ae7ceb1c6222b20341ec9aa1f2b2e4ffc4d0401b7af9f785d19a698",
+    },
+  },
+  ferron: {
+    x64: {
+      url: "https://github.com/ferronweb/ferron/releases/download/2.8.1/ferron-2.8.1-x86_64-unknown-linux-musl.zip",
+      archive: "22e766aaa445708b4a8c0853938c769dc984e97b67575fecacc24a716033ecc2",
+      binary: "4021cd5ff50d9d39823d42182b99450dc5521e3fbbc7c8bae7aeb64b94ebaf80",
+    },
+    arm64: {
+      url: "https://github.com/ferronweb/ferron/releases/download/2.8.1/ferron-2.8.1-aarch64-unknown-linux-musl.zip",
+      archive: "7c8098452f0dda19615e1b3a9de84e2c25e2ec5508663463937329a25ff751da",
+      binary: "f023bea426d49a43eb4d967904a5f57785a4aebbcf5a66d62a3681bb302d9388",
+    },
+  },
+  cloudflared: {
+    x64: {
+      url: "https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-amd64",
+      binary: "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2",
+    },
+    arm64: {
+      url: "https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-arm64",
+      binary: "4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947",
+    },
+  },
+};
+
+function selectedReleases({ argo, tuic }, arch = process.arch) {
+  const names = ["ferron"];
+  if (argo) names.push("shoes", "cloudflared");
+  if (tuic) names.push("iway");
+  return names.map(name => {
+    const release = RELEASES[name][arch];
+    if (!release) throw new Error(`${name} 没有适用于 Linux ${arch} 的 musl Release，请使用 Linux x64`);
+    return { name, ...release };
   });
 }
 
-function ensurePrivateDir(dir) {
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  if (process.platform !== "win32") fs.chmodSync(dir, 0o700);
-}
-
-function writePrivate(file, contents) {
-  fs.writeFileSync(file, contents, { mode: 0o600 });
-  if (process.platform !== "win32") fs.chmodSync(file, 0o600);
-}
-
-function genPassword(seed) {
-  return crypto.createHash("sha256").update(`${seed}-hysteria2`).digest("hex").slice(0, 32);
-}
-
-function genUuid(seed) {
-  const hash = crypto.createHash("md5").update(`${seed}-uuid`).digest("hex");
-  const variant = ((Number.parseInt(hash.slice(16, 18), 16) & 0x3f) | 0x80).toString(16);
-  return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-${variant}${hash.slice(18, 20)}-${hash.slice(20, 32)}`;
-}
-
-function getIdentity(seed = os.hostname() || "fixed-seed") {
-  return { uuid: genUuid(seed), password: genPassword(seed) };
-}
-
-function fetchPublicIp(fallback) {
-  const requestIp = (url) => new Promise((resolve, reject) => {
-    https.get(url, { timeout: 4000, headers: { "User-Agent": "Argo_XHTTP_TUIC" } }, (response) => {
-      let body = "";
-      response.setEncoding("utf8");
-      response.on("data", (chunk) => { body += chunk; });
-      response.on("end", () => response.statusCode === 200 && body.trim() ? resolve(body.trim()) : reject(new Error("public IP lookup failed")));
-    }).on("timeout", function onTimeout() { this.destroy(new Error("public IP lookup timed out")); }).on("error", reject);
-  });
-  return requestIp("https://api.ipify.org")
-    .catch(() => requestIp("https://ipv4.icanhazip.com"))
-    .catch(() => fallback);
+async function sha256(file) {
+  const hash = crypto.createHash("sha256");
+  for await (const chunk of fs.createReadStream(file)) hash.update(chunk);
+  return hash.digest("hex");
 }
 
 async function download(url, target, sha256, remaining = 8) {
   const response = await new Promise((resolve, reject) => {
     const request = https.get(url, { headers: { "User-Agent": "Argo_XHTTP_TUIC" } }, resolve);
     request.on("error", reject);
-    request.setTimeout(30000, () => request.destroy(new Error("下载超时")));
+    request.setTimeout(60000, () => request.destroy(new Error("下载超时")));
   });
   if (response.statusCode !== 200) {
     response.resume();
@@ -315,316 +271,301 @@ async function download(url, target, sha256, remaining = 8) {
   }
 }
 
-function xrayRelease(release, arch = process.arch) {
-  const name = arch === "arm64" ? "Xray-linux-arm64-v8a.zip" : "Xray-linux-64.zip";
-  const asset = release.assets.find(item => item.name === name);
-  if (!asset || release.draft || release.prerelease || !release.tag_name) throw new Error(`Xray 正式版中找不到 ${name}`);
-  const digest = /^sha256:([a-f0-9]{64})$/i.exec(asset.digest);
-  if (!digest) throw new Error(`${name} 缺少有效的 SHA-256 摘要`);
-  const url = new URL(asset.browser_download_url);
-  if (url.origin !== "https://github.com" || !url.pathname.startsWith("/XTLS/Xray-core/releases/download/")) {
-    throw new Error("Xray 下载地址无效");
+async function install({ name, url, archive, binary }, dir = DATA) {
+  const bin = path.join(dir, name);
+  if (fs.existsSync(bin) && fs.lstatSync(bin).isFile() && await sha256(bin) === binary) {
+    fs.chmodSync(bin, 0o700);
+    return;
   }
-  return { url: url.href, version: release.tag_name.replace(/^v/, ""), sha256: digest[1].toLowerCase() };
-}
-
-function xrayVersion(bin, env) {
-  const output = execFileSync(bin, ["version"], { encoding: "utf8", timeout: 10000, env });
-  const version = /^Xray\s+(\S+)/m.exec(output)?.[1];
-  if (!version) throw new Error("无法识别 Xray 版本");
-  return version;
-}
-
-async function ensureXray(env) {
-  let installed;
-  if (fs.existsSync(XRAY_BIN)) {
-    fs.chmodSync(XRAY_BIN, 0o700);
-    try { installed = xrayVersion(XRAY_BIN, env); }
-    catch { log("[Xray] 本地程序不可用，尝试重新下载"); }
-  }
+  const temp = fs.mkdtempSync(path.join(dir, name + "-"));
+  const candidate = path.join(temp, name);
+  const file = archive ? path.join(temp, "package") : candidate;
   try {
-    const { url, sha256, version } = xrayRelease(await fetchLatestRelease("XTLS/Xray-core"));
-    if (installed === version) {
-      log(`[Xray] 已是最新正式版 ${version}`);
-      return;
-    }
-    log(`[下载] Xray ${version}`);
-    const temp = fs.mkdtempSync(path.join(DATA_DIR, "xray-"));
-    const archive = path.join(temp, "xray.zip");
-    try {
-      await download(url, archive, sha256);
-      execFileSync("unzip", ["-q", archive, "xray", "-d", temp]);
-      const candidate = path.join(temp, "xray");
-      fs.chmodSync(candidate, 0o700);
-      if (xrayVersion(candidate, env) !== version) throw new Error("Xray 版本与发布记录不符");
-      fs.renameSync(candidate, XRAY_BIN);
-    } finally {
-      fs.rmSync(temp, { recursive: true, force: true });
-    }
-  } catch (error) {
-    if (!installed) throw error;
-    log(`[Xray] 更新失败，继续使用本地 ${installed}：${error.message}`);
-  }
-}
-
-function checkXray(config, env) {
-  const temp = path.join(DATA_DIR, "xray.part.json");
-  try {
-    writePrivate(temp, `${JSON.stringify(config, null, 2)}\n`);
-    execFileSync(XRAY_BIN, ["run", "-test", "-c", temp], { stdio: "inherit", timeout: 30000, env });
-    fs.renameSync(temp, XRAY_CONFIG);
-  } finally {
-    fs.rmSync(temp, { force: true });
-  }
-}
-
-function findCertificate(dir, domain, now = Date.now()) {
-  let best;
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    const file = path.join(dir, entry.name);
-    let candidate;
-    if (entry.isDirectory()) {
-      candidate = findCertificate(file, domain, now);
-    } else if (entry.isFile() && entry.name === `${domain}.crt`) {
+    console.log(`[下载] ${url}`);
+    for (let attempt = 1; ; attempt++) {
       try {
-        const chain = fs.readFileSync(file);
-        const cert = new crypto.X509Certificate(chain);
-        const expires = Date.parse(cert.validTo);
-        if (Date.parse(cert.validFrom) > now || expires <= now || !cert.checkHost(domain)) continue;
-        const key = fs.readFileSync(path.join(dir, `${domain}.key`));
-        if (!cert.checkPrivateKey(crypto.createPrivateKey(key))) continue;
-        candidate = { chain, key, expires };
+        await download(url, file, archive || binary);
+        break;
       } catch (error) {
-        // Caddy may still be writing one half of a new pair.
-        if (error.code === "EACCES" || error.code === "EPERM") throw error;
+        if (attempt >= 3) throw new Error(`${name} 下载失败：${error.message}`);
+        console.warn(`[${name}] ${error.message}，稍后重试`);
+        await sleep(2000 * attempt);
       }
     }
-    if (candidate && (!best || candidate.expires > best.expires)) best = candidate;
-  }
-  return best;
-}
-
-function syncCertificate({ certDir, certDomain, tlsDir }) {
-  const pair = findCertificate(certDir, certDomain);
-  if (!pair) return false;
-  let current;
-  try {
-    current = fs.readlinkSync(tlsDir);
-    if (fs.readFileSync(path.join(tlsDir, "fullchain.pem")).equals(pair.chain) &&
-        fs.readFileSync(path.join(tlsDir, "privkey.pem")).equals(pair.key)) return true;
-  } catch (error) {
-    if (error.code !== "ENOENT") throw error;
-  }
-
-  // Publish a complete pair with one rename. Xray always reads the same two paths.
-  const next = current === "hy2-tls-a" ? "hy2-tls-b" : "hy2-tls-a";
-  const dir = path.join(path.dirname(tlsDir), next);
-  ensurePrivateDir(dir);
-  writePrivate(path.join(dir, "fullchain.pem"), pair.chain);
-  writePrivate(path.join(dir, "privkey.pem"), pair.key);
-  fs.rmSync(`${tlsDir}.next`, { force: true });
-  fs.symlinkSync(next, `${tlsDir}.next`);
-  fs.renameSync(`${tlsDir}.next`, tlsDir);
-  log(`[证书] 已同步 ${certDomain}，有效期至 ${new Date(pair.expires).toISOString()}`);
-  return true;
-}
-
-function scheduleRetry(callback, delay, label) {
-  if (stopping) return;
-  const timer = setTimeout(() => {
-    retryTimers.delete(timer);
-    Promise.resolve().then(callback).catch((error) => log(`[${label}] ${error.message}`));
-  }, delay);
-  retryTimers.add(timer);
-}
-
-function attachLogs(child, label, { lines = false } = {}) {
-  if (lines) {
-    const reader = readline.createInterface({ input: child.stderr });
-    reader.on("line", (line) => {
-      const clean = line.replace(/\u001b\[[0-9;]*m/g, "");
-      const region = clean.match(/(?:location|region)["=:\s]+([a-zA-Z0-9]{3,4})/i)
-        || clean.match(/Registered tunnel connection.*?\b([A-Z0-9]{3,4})\b/i);
-      if (region) {
-        const code = region[1].toUpperCase();
-        const name = EDGE_NAMES[code.replace(/[0-9]/g, "")] || code;
-        log(`[Argo] 已连接 Cloudflare 边缘节点 ${code}（${name}）`);
+    if (archive) {
+      const zip = url.endsWith(".zip");
+      const args = zip ? ["-p", file, name] : ["-xzOf", file, name];
+      const fd = fs.openSync(candidate, "wx", 0o700);
+      try {
+        execFileSync(zip ? "unzip" : "tar", args, {
+          timeout: 60000, stdio: ["ignore", fd, "pipe"], env: { PATH: process.env.PATH },
+        });
+      } finally {
+        fs.closeSync(fd);
       }
-    });
-  } else {
-    child.stdout?.on("data", (chunk) => process.stdout.write(`[${label}] ${chunk}`));
-    child.stderr?.on("data", (chunk) => process.stderr.write(`[${label}] ${chunk}`));
-  }
-  child.on("error", (error) => log(`[${label}] 进程启动失败：${error.message}`));
-}
-
-function startService(service) {
-  if (stopping) return;
-  const { bin, args, env } = service;
-  const name = path.basename(bin);
-  const lines = bin === CLOUDFLARED_BIN;
-  const child = spawn(bin, args, {
-    stdio: lines ? ["ignore", "ignore", "pipe"] : ["ignore", "inherit", "inherit"], env,
-  });
-  service.child = child;
-  children.add(child);
-  attachLogs(child, name, { lines });
-  child.once("close", (code, signal) => {
-    children.delete(child);
-    service.child = null;
-    if (stopping) return;
-    if (service.reloading) {
-      service.reloading = false;
-      startService(service);
-      return;
+      if (await sha256(candidate) !== binary) throw new Error(`${name} 解压后 SHA-256 校验失败`);
     }
-    log(`[警告] ${name} 已退出（code=${code}, signal=${signal}），3 秒后重启`);
-    scheduleRetry(() => startService(service), 3000, name);
-  });
-}
-
-function watchCertificate(settings, service, active) {
-  let attempts = 0;
-  function refresh() {
-    if (stopping) return;
-    try {
-      if (syncCertificate(settings)) {
-        if (!active) {
-          checkXray(settings.xrayConfig, service.env);
-          if (service.child) {
-            service.reloading = true;
-            service.child.kill("SIGTERM");
-          } else if (!settings.enableArgo) {
-            startService(service);
-          }
-          // A crashed XHTTP process already has a retry scheduled with the new config.
-          active = true;
-          log(`[Xray] 已启用 Hysteria2 UDP ${settings.hy2Port}`);
-        }
-        attempts = 0;
-      } else if (attempts++ % 12 === 0) {
-        log(`[证书] 等待 Caddy 为 ${settings.certDomain} 生成有效证书与私钥`);
-      }
-    } catch (error) {
-      log(`[证书] ${error.message}，稍后重试`);
-    }
-    scheduleRetry(refresh, active ? 60000 : 5000, "证书");
+    fs.chmodSync(candidate, 0o700);
+    fs.renameSync(candidate, bin);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
   }
-  scheduleRetry(refresh, active ? 60000 : 5000, "证书");
 }
 
-function spawnTunnel(settings, env) {
-  const args = [
-    "tunnel", "--no-autoupdate", "--retries", "5", "--grace-period", "1s",
-    "--protocol", settings.argoProtocol, "--ha-connections", String(settings.argoConnections), "run",
+function buildShoes({ argo: a, uuid }) {
+  return [{
+    address: `127.0.0.1:${a.port}`,
+    protocol: {
+      type: "xhttp", path: a.route, mode: "auto",
+      limits: {
+        setup_timeout_secs: a.setup, packet_timeout_secs: a.packet,
+        max_buffered_bytes: a.buffer, max_session_buffered_bytes: Math.min(a.buffer / 2, 16 * 1024 * 1024),
+        h2_stream_window_bytes: 4 * 1024 * 1024,
+        h2_connection_window_bytes: Math.min(a.buffer, 16 * 1024 * 1024),
+      },
+      protocol: { type: "vless", user_id: uuid },
+    },
+  }];
+}
+
+function buildIway({ tuic: t, uuid }) {
+  // 此 Release 的服务端内置 BBR，拥塞控制无需额外的 TOML 字段。
+  return `[tuic]
+enabled = true
+server_addr = "[::]:${t.port}"
+cert_path = ${quote(t.cert)}
+key_path = ${quote(t.key)}
+
+[[tuic.users]]
+uuid = ${quote(uuid)}
+password = ${quote(t.password)}
+
+[udp_session]
+session_timeout = ${t.session}
+socket_timeout = ${Math.min(t.timeout, t.session)}
+
+[runtime]
+tcp_connect_timeout = ${t.timeout}
+tls_handshake_timeout = ${t.timeout}
+auth_timeout = ${t.timeout}
+
+[security]
+cert_check_interval_secs = 60
+block_private_outbound = true
+`;
+}
+
+function buildFerron({ httpsPort, site, dir, email, directory, tuic, argo }) {
+  const lines = [
+    "globals {",
+    "  error_log_stderr #true",
+    "  default_http_port #null",
+    `  default_https_port ${httpsPort}`,
+    '  protocols "h1" "h2"',
+    "  h2_initial_window_size 4194304",
+    "  buffer_request #null",
+    "  buffer_response #null",
+    `  timeout ${argo ? (argo.setup + argo.packet) * 1000 : 300000}`,
+    "}",
   ];
-  log("启动 Cloudflare 固定隧道（QUIC）...");
-  startService({ bin: CLOUDFLARED_BIN, args, env: { ...env, TUNNEL_TOKEN: settings.argoToken } });
+  for (const domain of new Set([tuic?.domain, argo?.domain].filter(Boolean))) {
+    lines.push(
+      `${quote(domain)} {`,
+      `  root ${quote(site)}`,
+      "  auto_tls #true",
+      `  auto_tls_cache ${quote(path.join(dir, "acme"))}`,
+      `  auto_tls_directory ${quote(directory)}`,
+      '  auto_tls_challenge "dns-01" provider="cloudflare" api_key="{env:CF_API_TOKEN}"',
+    );
+    if (email) lines.push(`  auto_tls_contact ${quote(email)}`);
+    if (domain === tuic?.domain) lines.push(`  auto_tls_save_data ${quote(tuic.cert)} ${quote(tuic.key)}`);
+    if (domain === argo?.domain) {
+      lines.push(
+        `  location ${quote(argo.route)} remove_base=#false {`,
+        `    proxy "http://127.0.0.1:${argo.port}"`,
+        "    proxy_http2_only #true",
+        "    proxy_keepalive #true",
+        "  }",
+      );
+    }
+    lines.push("}");
+  }
+  return lines.join("\n") + "\n";
 }
 
-function buildLinks(settings, publicIp, cfIp, cfPort) {
+function buildLinks({ uuid, tuic: t, argo: a }) {
+  const uriHost = host => net.isIPv6(host) ? `[${host}]` : host;
   const links = [];
-  if (settings.enableHy2) {
-    const query = new URLSearchParams({ sni: settings.certDomain, insecure: "0" });
-    links.push(`hysteria2://${encodeURIComponent(settings.hy2Password)}@${uriHost(publicIp)}:${settings.hy2Port}?${query}#Hysteria2`);
-  }
-  if (settings.enableArgo) {
+  if (t) {
     const query = new URLSearchParams({
-      encryption: "none", security: "tls", alpn: "h3", sni: settings.argoDomain,
-      fp: "chrome", type: "xhttp", mode: "auto", host: settings.argoDomain, path: settings.xhttpPath,
+      sni: t.domain, alpn: "h3", congestion_control: "bbr", udp_relay_mode: t.udpMode, allow_insecure: "0",
     });
-    links.push(`vless://${settings.uuid}@${uriHost(cfIp)}:${cfPort}?${query}#Argo-XHTTP-Xray`);
+    links.push(`tuic://${uuid}:${encodeURIComponent(t.password)}@${uriHost(t.host)}:${t.port}?${query}#TUIC-iWay`);
+  }
+  if (a) {
+    const query = new URLSearchParams({
+      encryption: "none", security: "tls", alpn: "h2", sni: a.domain, fp: "chrome",
+      type: "xhttp", mode: a.mode, host: a.domain, path: a.route,
+    });
+    links.push(`vless://${uuid}@${uriHost(a.host)}:${a.edgePort}?${query}#Argo-XHTTP-Shoes`);
   }
   return links;
 }
 
-function uriHost(host) {
-  const value = String(host).trim();
-  if (!value || /[\s/@?#]/.test(value)) throw new Error("CFIP/SERVER_IP must be an IP address or DNS hostname");
-  return value.includes(":") && !value.startsWith("[") ? `[${value}]` : value;
+function tunnelArgs(a) {
+  return [
+    "tunnel", "--no-autoupdate", "--protocol", a.protocol, "--ha-connections", String(a.connections),
+    "--retries", String(a.retries), "--grace-period", "5s", "run",
+  ];
 }
 
-function writeSubscription(links) {
-  const text = `${Buffer.from(links.join("\n")).toString("base64")}\n`;
-  writePrivate(URL_PATH, text);
-  log(`[链接] Base64 订阅已写入 ${URL_PATH}`);
-}
-
-async function shutdown(signal) {
-  if (stopping) return;
-  stopping = true;
-  log(`[退出] 收到 ${signal}，停止子进程`);
-  for (const timer of retryTimers) clearTimeout(timer);
-  retryTimers.clear();
-  const closed = [...children].map((child) => new Promise((resolve) => child.once("close", resolve)));
-  for (const child of children) {
-    try { child.kill("SIGTERM"); } catch {}
+function certificateReady(t, now = Date.now()) {
+  try {
+    const cert = new crypto.X509Certificate(fs.readFileSync(t.cert));
+    return Date.parse(cert.validFrom) <= now && now < Date.parse(cert.validTo) &&
+      !!cert.checkHost(t.domain) && cert.checkPrivateKey(crypto.createPrivateKey(fs.readFileSync(t.key)));
+  } catch (error) {
+    // Ferron 签发或续期时会先后写入两个文件，等待下一次检查。
+    if (error.code === "EACCES" || error.code === "EPERM") throw error;
+    return false;
   }
-  await Promise.race([Promise.all(closed), sleep(5000)]);
-  for (const child of children) {
-    if (child.exitCode === null && child.signalCode === null) {
-      try { child.kill("SIGKILL"); } catch {}
+}
+
+function checkSite(site) {
+  const root = fs.realpathSync(site);
+  const data = fs.realpathSync(DATA);
+  const contains = (parent, file) => file === parent || file.startsWith(parent + path.sep);
+  if (!fs.statSync(root).isDirectory() || root === "/" || contains(root, data) || contains(data, root) ||
+      contains(root, fs.realpathSync(__dirname))) {
+    throw new Error("SITE_ROOT 必须是独立的公开目录，不能包含项目、订阅或运行数据");
+  }
+}
+
+function check(name, args, env) {
+  execFileSync(privateFile(name), args, {
+    timeout: 30000, encoding: "utf8", env, stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+function supervisor() {
+  const children = new Set();
+  const timers = new Set();
+  let stopping = false;
+
+  function later(callback, ms) {
+    if (stopping) return;
+    const timer = setTimeout(() => {
+      timers.delete(timer);
+      callback();
+    }, ms);
+    timers.add(timer);
+  }
+
+  function start(name, args, env, failures = 0) {
+    if (stopping) return;
+    const since = Date.now();
+    const child = spawn(privateFile(name), args, { env, stdio: ["ignore", "inherit", "inherit"] });
+    children.add(child);
+    child.on("error", err => console.error(`[${name}] ${err.message}`));
+    child.once("close", (code, signal) => {
+      children.delete(child);
+      if (stopping) return;
+      if (Date.now() - since > 60000) failures = 0;
+      const seconds = Math.min(30, 2 ** failures);
+      console.warn(`[${name}] 已退出（${signal || code}），${seconds} 秒后重启`);
+      later(() => start(name, args, env, failures + 1), seconds * 1000);
+    });
+  }
+
+  function stop() {
+    if (stopping) return;
+    stopping = true;
+    for (const timer of timers) clearTimeout(timer);
+    for (const child of children) child.kill("SIGTERM");
+    setTimeout(() => {
+      for (const child of children) child.kill("SIGKILL");
+    }, 7000).unref();
+  }
+  process.once("SIGTERM", stop);
+  process.once("SIGINT", stop);
+  return { start, later, stop };
+}
+
+function startTuic(manager, tuic, file, env) {
+  let attempts = 0;
+  function waitForCertificate() {
+    try {
+      if (certificateReady(tuic)) {
+        check("iway", ["--check", file], env);
+        // iWay 自带证书监视器，后续续期由其热加载，不重启其他进程。
+        manager.start("iway", [file], env);
+        return;
+      }
+      if (attempts++ % 12 === 0) console.log(`[TUIC] 等待 Ferron 为 ${tuic.domain} 签发有效证书`);
+    } catch (error) {
+      // TOML 校验失败时，原始错误可能包含密码。
+      console.error(`[TUIC] 证书或 iWay 配置校验失败（${error.code || error.status || "未知"}），将重试`);
     }
+    manager.later(waitForCertificate, 5000);
   }
-  process.exit(0);
+  waitForCertificate();
 }
 
 async function main() {
   if (process.platform !== "linux" || !["x64", "arm64"].includes(process.arch)) {
-    throw new Error("仅支持 Linux amd64/arm64");
+    throw new Error("仅支持 Linux x64 和 arm64");
   }
-  const input = { ...DEFAULTS, ...process.env };
-  const identity = getIdentity();
-  const settings = buildConfig(input, {
-    filePath: DATA_DIR,
-    uuid: value(input, "UUID") || identity.uuid,
-    hy2Password: value(input, "HY2_PASSWORD") || identity.password,
-  });
-  const env = { ...process.env };
-  for (const key of ["CF_API_TOKEN", "ARGO_AUTH", "HY2_PASSWORD", "UUID", "CADDY_CF_API_TOKEN", "TUNNEL_TOKEN"]) delete env[key];
-  const caddyEnv = { ...env, CADDY_CF_API_TOKEN: value(input, "CF_API_TOKEN") };
-  ensurePrivateDir(DATA_DIR);
-  ensurePrivateDir(settings.certDir);
-  await ensureXray(env);
-  if (settings.enableArgo && !fs.existsSync(CLOUDFLARED_BIN)) await download(ARCHIVE_URL, CLOUDFLARED_BIN);
-  const publicIp = settings.enableHy2 ? value(input, "SERVER_IP") || await fetchPublicIp(settings.certDomain) : "";
-  const links = buildLinks(settings, publicIp, value(input, "CFIP"), parsePort(input.CFPORT, "CFPORT"));
+  const input = { ...REQUIRED, ...OPTIONAL, ...process.env };
+  process.umask(0o077);
+  fs.mkdirSync(DATA, { recursive: true, mode: 0o700 });
+  fs.chmodSync(DATA, 0o700);
+  const c = buildConfig(input, loadIdentity(privateFile("identity.json")));
+  if (c.site === path.join(__dirname, "site") && !fs.existsSync(c.site)) {
+    fs.mkdirSync(c.site);
+    fs.writeFileSync(path.join(c.site, "index.html"), '<!doctype html><meta charset="utf-8"><title>网站首页</title><h1>网站首页</h1>\n');
+  }
+  checkSite(c.site);
+  fs.mkdirSync(privateFile("acme"), { recursive: true, mode: 0o700 });
+  // 仅传递运行所需的环境变量，两个 Cloudflare 令牌分别交给对应的子进程。
+  const env = { PATH: process.env.PATH, HOME: DATA, LANG: "C.UTF-8" };
+  for (const release of selectedReleases(c)) await install(release);
+  const ferron = privateFile("ferron.kdl");
+  const shoes = privateFile("shoes.yaml");
+  const iway = privateFile("iway.toml");
+  writePrivate(ferron, buildFerron(c));
+  if (c.argo) {
+    // JSON 是 YAML 的子集，直接序列化避免路径和凭据破坏缩进。
+    writePrivate(shoes, quote(buildShoes(c), null, 2) + "\n");
+    check("shoes", ["check", shoes], env);
+  }
+  if (c.tuic) writePrivate(iway, buildIway(c));
+  const sub = path.join(__dirname, "sub.txt");
+  writePrivate(sub, Buffer.from(buildLinks(c).join("\n")).toString("base64") + "\n");
+  console.log(`[订阅] 已写入 ${sub}，证书和隧道就绪后即可连接`);
 
-  await ensureCaddy();
-  checkCaddy(settings, caddyEnv);
-  const xray = { bin: XRAY_BIN, args: ["run", "-c", XRAY_CONFIG], env };
-  const ready = !settings.enableHy2 || syncCertificate(settings);
-  if (ready) {
-    checkXray(settings.xrayConfig, env);
-  } else if (settings.enableArgo) {
-    const { inbounds, outbounds } = settings.xrayConfig;
-    checkXray({ inbounds: inbounds.filter(inbound => inbound.protocol === "vless"), outbounds }, env);
+  const manager = supervisor();
+  try {
+    manager.start("ferron", ["-c", ferron], { ...env, CF_API_TOKEN: input.CF_API_TOKEN.trim() });
+    if (c.argo) {
+      console.log(`[Argo] 回源 https://127.0.0.1:${c.httpsPort}，Origin Server Name 设置为 ${c.argo.domain}，打开 HTTP/2 回源`);
+      manager.start("shoes", [shoes], env);
+      manager.start("cloudflared", tunnelArgs(c.argo), { ...env, TUNNEL_TOKEN: input.ARGO_AUTH.trim() });
+    }
+    if (c.tuic) startTuic(manager, c.tuic, iway, env);
+  } catch (error) {
+    manager.stop();
+    throw error;
   }
-  if (settings.enableHy2) {
-    log(ready ? `[Xray] Hysteria2 UDP ${settings.hy2Port}` : `[证书] 等待 Caddy 签发 ${settings.certDomain}，暂缓启动 Hysteria2`);
-  }
-  if (settings.enableArgo) log(`[Xray] VLESS + XHTTP 回源 127.0.0.1:${settings.argoPort}`);
-  log(`[Caddy] HTTPS https://${settings.siteDomains[0]}:${settings.caddyHttpsPort}（HTTP/1.1、HTTP/2 TCP）；目录 ${settings.siteRoot}`);
-  if (settings.enableArgo) {
-    log(`[Cloudflare] 全路径回源 https://127.0.0.1:${settings.caddyHttpsPort}，HTTP2 Origin 已启用`);
-    log(`[Cloudflare] Origin Server Name 使用 ${settings.siteDomains.join("、")} 中与回源域名匹配的域名`);
-  }
-  writeSubscription(links);
-
-  process.on("SIGINT", () => { void shutdown("SIGINT"); });
-  process.on("SIGTERM", () => { void shutdown("SIGTERM"); });
-  startService({ bin: CADDY_BIN, args: ["run", "--config", CADDYFILE_PATH, "--adapter", "caddyfile"], env: caddyEnv });
-  if (ready || settings.enableArgo) startService(xray);
-  if (settings.enableHy2) watchCertificate(settings, xray, ready);
-  if (settings.enableArgo) spawnTunnel(settings, env);
-  process.stdin.resume();
 }
 
-module.exports = { buildConfig, buildLinks, buildCaddyfile, xrayRelease, syncCertificate, parsePort, validUuid, getIdentity, genUuid, genPassword };
+module.exports = {
+  buildConfig, buildShoes, buildIway, buildFerron, buildLinks, tunnelArgs,
+  selectedReleases, install, certificateReady, loadIdentity,
+};
 
 if (require.main === module) {
-  main().catch((error) => {
-    log(`[启动失败] ${error.message}`);
+  main().catch(error => {
+    console.error(`[启动失败] ${error.message}`);
     process.exitCode = 1;
   });
 }
