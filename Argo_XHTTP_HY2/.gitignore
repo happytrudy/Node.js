@@ -1,0 +1,4 @@
+.tmp/
+sub.txt
+node_modules/
+*.part

@@ -51,6 +51,8 @@ const OPTIONAL = {
   XHTTP_PATH: "",
   // XHTTP 客户端模式，默认 packet-up 分段上传，也支持 auto 和 stream-up。
   XHTTP_MODE: "packet-up",
+  // 设为 1 时记录 Ferron 回源的路由、时间、方法和状态码，排障结束后改回 0。
+  XHTTP_TRACE: "0",
   // XHTTP 会话建立超时秒数，允许上下行在弱网中错峰到达。
   XHTTP_SETUP_TIMEOUT: "90",
   // XHTTP 上传无进展超时秒数，持续有数据传输时会重置。
@@ -172,6 +174,7 @@ function buildConfig(env, identity = randomIdentity(), dir = DATA) {
       protocol: choice("ARGO_PROTOCOL", ["auto", "quic", "http2"]),
       connections: number("ARGO_CONNECTIONS", 1, 4), retries: number("ARGO_RETRIES", 1, 30),
       mode: choice("XHTTP_MODE", ["auto", "packet-up", "stream-up"]),
+      trace: choice("XHTTP_TRACE", ["0", "1"]) === "1",
       setup: number("XHTTP_SETUP_TIMEOUT", 5, 600), packet: number("XHTTP_PACKET_TIMEOUT", 10, 1800),
       buffer: number("XHTTP_BUFFER_MB", 8, 2048) * 1024 * 1024,
     };
@@ -365,6 +368,10 @@ block_private_outbound = true
 
 // Ferron 2 的 listen_ip 对整个进程生效，两个实例分别绑定回环 HTTP 和公网 HTTPS。
 function buildFerronHttp({ httpPort, site, argo }) {
+  // 默认路径包含 UUID，访问日志不输出 URI、请求头或客户端地址。
+  const accessLog = (route, indent) => argo.trace
+    ? `\n${indent}log_stdout #true\n${indent}log_format "[Ferron ${route}] {timestamp} {method} {status_code}"`
+    : "";
   return `globals {
   listen_ip "127.0.0.1"
   default_http_port ${httpPort}
@@ -378,8 +385,8 @@ function buildFerronHttp({ httpPort, site, argo }) {
 }
 * {
   auto_tls #false
-  root ${quote(site)}
-  location ${quote(argo.route)} remove_base=#false {
+  root ${quote(site)}${accessLog("site", "  ")}
+  location ${quote(argo.route)} remove_base=#false {${accessLog("xhttp", "    ")}
     proxy "http://127.0.0.1:${argo.port}"
     proxy_http2_only #true
     proxy_keepalive #true

@@ -59,6 +59,7 @@ test("缺少必填参数或输入错误时在下载前报错", () => {
     [{ ...argo, FERRON_HTTP_PORT: 65536 }, /FERRON_HTTP_PORT/],
     [{ ...argo, ARGO_CONNECTIONS: 5 }, /ARGO_CONNECTIONS/],
     [{ ...argo, XHTTP_BUFFER_MB: "0" }, /XHTTP_BUFFER_MB/],
+    [{ ...argo, XHTTP_TRACE: "yes" }, /XHTTP_TRACE/],
     [{ ...argo, XHTTP_PATH: "/test/../site" }, /XHTTP_PATH/],
     [{ ...argo, ARGO_DOMAIN: 'foo.example.com" {}' }, /ARGO_DOMAIN/],
     [{ ...argo, CFIP: "a@site.com" }, /CFIP/], [{ ...tuic, TUIC_PORT: 65536 }, /TUIC_PORT/],
@@ -89,6 +90,7 @@ test("Argo HTTP 仅绑定 IPv4 回环地址，独立运行时无需 DNS 令牌�
   assert.match(kdl, /default_http_port 8080/);
   assert.match(kdl, /default_https_port #null/);
   assert.match(kdl, /auto_tls #false/);
+  assert.doesNotMatch(kdl, /log_stdout|log_format/);
   assert.doesNotMatch(kdl, /auto_tls_challenge|CF_API_TOKEN|tunnel-token|auto_tls_cache/);
   assert.match(buildFerronHttp(buildConfig({ ...both, FERRON_HTTP_PORT: "9080" })), /default_http_port 9080/);
 });
@@ -193,16 +195,18 @@ test("实际 Ferron HTTP 回源保留路径，仅将指定路径转发到 Shoes"
     await once(socket, "listening");
   }
   const c = buildConfig({ ...argo, FERRON_HTTP_PORT: sockets[0].address().port,
-    XHTTP_PORT: sockets[1].address().port, XHTTP_PATH: "/api/data" }, undefined, dir);
+    XHTTP_PORT: sockets[1].address().port, XHTTP_PATH: "/api/data", XHTTP_TRACE: "1" }, undefined, dir);
   for (const socket of sockets) socket.close();
   const processes = [];
+  let logs = "";
   for (const [name, file, body] of [
     ["shoes", "shoes.yaml", JSON.stringify(buildShoes(c))],
     ["ferron", "ferron-http.kdl", buildFerronHttp(c)],
   ]) {
     fs.writeFileSync(path.join(dir, file), body);
     const child = spawn(bin(name), name === "shoes" ? [file] : ["-c", file],
-      { cwd: dir, env: { HOME: dir }, stdio: "ignore" });
+      { cwd: dir, env: { HOME: dir }, stdio: ["ignore", name === "ferron" ? "pipe" : "ignore", "ignore"] });
+    child.stdout?.on("data", data => { logs += data; });
     processes.push(child);
     t.after(async () => {
       if (child.exitCode !== null || child.signalCode !== null) return;
@@ -225,4 +229,27 @@ test("实际 Ferron HTTP 回源保留路径，仅将指定路径转发到 Shoes"
   const home = await fetch(`http://127.0.0.1:${c.httpPort}/`, { signal: AbortSignal.timeout(3000) });
   assert.equal(home.status, 200);
   assert.equal(await home.text(), fs.readFileSync(path.join(c.site, "index.html"), "utf8"));
+
+  // 同一 packet-up 会话的下载与首包上传都应返回 Shoes 特有的响应头。
+  const session = `http://127.0.0.1:${c.httpPort}${c.argo.route}/test-session`;
+  const headers = { Referer: `https://${c.argo.domain}/?x_padding=${"X".repeat(128)}` };
+  const signal = AbortSignal.timeout(3000);
+  const down = await fetch(session, { headers, signal });
+  try {
+    const up = await fetch(session + "/0", { headers, signal, method: "POST", body: Buffer.from([0]) });
+    for (const response of [down, up]) {
+      assert.equal(response.status, 200);
+      assert.match(response.headers.get("x-padding"), /^X{100,1000}$/);
+    }
+    await up.arrayBuffer();
+  } finally {
+    await down.body?.cancel();
+  }
+  for (let i = 0; i < 40 && !logs.includes("POST 200"); i++) {
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  assert.match(logs, /\[Ferron site\] .* GET 200/);
+  assert.match(logs, /\[Ferron xhttp\] .* GET 200/);
+  assert.match(logs, /\[Ferron xhttp\] .* POST 200/);
+  assert.doesNotMatch(logs, /api\/data|test-session|x_padding|edge\.example\.org/);
 });
