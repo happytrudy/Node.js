@@ -5,13 +5,13 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { execFileSync } = require("node:child_process");
+const { execFileSync, spawn } = require("node:child_process");
 const {
-  buildConfig, buildShoes, buildIway, buildFerron, buildLinks, selectedReleases,
-  tunnelArgs, loadIdentity, certificateReady,
+  buildConfig, buildShoes, buildIway, buildFerronHttp, buildFerronHttps, buildLinks, selectedReleases,
+  tunnelArgs, loadIdentity, certificateReady, probeXhttp,
 } = require("./index");
 
-const argo = { CF_API_TOKEN: "dns-token", ARGO_DOMAIN: "edge.example.org", ARGO_AUTH: "tunnel-token" };
+const argo = { ARGO_DOMAIN: "edge.example.org", ARGO_AUTH: "tunnel-token" };
 const tuic = { CF_API_TOKEN: "dns-token", CERT_DOMAIN: "direct.example.org", TUIC_PORT: "24435" };
 const both = { ...tuic, ...argo };
 
@@ -54,6 +54,9 @@ test("缺少必填参数或输入错误时在下载前报错", () => {
     [{}, /TUIC_PORT/], [{ ...argo, ARGO_AUTH: "" }, /ARGO_AUTH/],
     [{ ...both, CF_API_TOKEN: "" }, /CF_API_TOKEN/], [{ ...tuic, CERT_DOMAIN: "" }, /CERT_DOMAIN/],
     [{ ...both, XHTTP_PORT: tuic.TUIC_PORT }, /FERRON_HTTPS_PORT/],
+    [{ ...both, FERRON_HTTP_PORT: tuic.TUIC_PORT }, /FERRON_HTTPS_PORT/],
+    [{ ...argo, FERRON_HTTP_PORT: 8001 }, /XHTTP_PORT/],
+    [{ ...argo, FERRON_HTTP_PORT: 65536 }, /FERRON_HTTP_PORT/],
     [{ ...argo, ARGO_CONNECTIONS: 5 }, /ARGO_CONNECTIONS/],
     [{ ...argo, XHTTP_BUFFER_MB: "0" }, /XHTTP_BUFFER_MB/],
     [{ ...argo, XHTTP_PATH: "/test/../site" }, /XHTTP_PATH/],
@@ -65,20 +68,44 @@ test("缺少必填参数或输入错误时在下载前报错", () => {
   ]) assert.throws(() => buildConfig(env), error);
 });
 
-test("Ferron 仅监听 TCP，按域名导出证书且不在 KDL 写入令牌", () => {
+test("公网 HTTPS 只为直连域名申请证书，未开放 XHTTP 或明文 HTTP", () => {
   const c = buildConfig(both);
-  const kdl = buildFerron(c);
+  const kdl = buildFerronHttps(c);
   assert.match(kdl, /default_http_port #null/);
   assert.match(kdl, /default_https_port 24435/);
   assert.match(kdl, /protocols "h1" "h2"/);
-  assert.doesNotMatch(kdl, /"h3"|dns-token|tunnel-token/);
+  assert.doesNotMatch(kdl, /"h3"|dns-token|tunnel-token|edge\.example\.org|location |proxy |listen_ip/);
   assert.equal(kdl.match(/auto_tls_save_data/g).length, 1);
-  assert.equal(kdl.match(/provider="cloudflare" api_key="\{env:CF_API_TOKEN\}"/g).length, 2);
+  assert.equal(kdl.match(/provider="cloudflare" api_key="\{env:CF_API_TOKEN\}"/g).length, 1);
   assert.ok(kdl.includes(c.tuic.cert) && kdl.includes(c.tuic.key));
-  assert.doesNotMatch(buildFerron(buildConfig(argo)), /auto_tls_save_data/);
-  assert.doesNotMatch(buildFerron(buildConfig(tuic)), /proxy /);
-  const one = buildFerron(buildConfig({ ...both, ARGO_DOMAIN: tuic.CERT_DOMAIN }));
-  assert.equal(one.match(/auto_tls_challenge/g).length, 1);
+  assert.equal(buildFerronHttps(buildConfig(tuic)), kdl);
+});
+
+test("Argo HTTP 仅绑定 IPv4 回环地址，独立运行时无需 DNS 令牌或证书", () => {
+  const c = buildConfig(argo);
+  const kdl = buildFerronHttp(c);
+  assert.equal(c.httpsPort, undefined);
+  assert.match(kdl, /listen_ip "127\.0\.0\.1"/);
+  assert.match(kdl, /default_http_port 8080/);
+  assert.match(kdl, /default_https_port #null/);
+  assert.match(kdl, /auto_tls #false/);
+  assert.doesNotMatch(kdl, /auto_tls_challenge|CF_API_TOKEN|tunnel-token|auto_tls_cache/);
+  assert.match(buildFerronHttp(buildConfig({ ...both, FERRON_HTTP_PORT: "9080" })), /default_http_port 9080/);
+});
+
+test("XHTTP 客户端使用 HTTP/3，隧道协议和 Ferron 本机回源独立配置", () => {
+  for (const env of [argo, { ...both, ARGO_PROTOCOL: "http2" }]) {
+    const c = buildConfig(env);
+    const link = new URL(buildLinks(c).find(raw => raw.startsWith("vless://")));
+    assert.equal(link.port, "443");
+    assert.equal(link.searchParams.get("type"), "xhttp");
+    assert.equal(link.searchParams.get("security"), "tls");
+    assert.equal(link.searchParams.get("alpn"), "h3");
+    assert.equal(link.searchParams.get("sni"), argo.ARGO_DOMAIN);
+    assert.equal(link.searchParams.get("host"), argo.ARGO_DOMAIN);
+    assert.match(buildFerronHttp(c), /proxy_http2_only #true/);
+    assert.equal(c.argo.protocol, env.ARGO_PROTOCOL || "auto");
+  }
 });
 
 test("XHTTP 的订阅、回源路径与 Shoes 入站一致，参数覆盖默认值", () => {
@@ -86,7 +113,7 @@ test("XHTTP 的订阅、回源路径与 Shoes 入站一致，参数覆盖默认�
     XHTTP_SETUP_TIMEOUT: 70, XHTTP_PACKET_TIMEOUT: 250, XHTTP_BUFFER_MB: 32 });
   const [inbound] = buildShoes(c);
   const link = new URL(buildLinks(c)[0]);
-  const kdl = buildFerron(c);
+  const kdl = buildFerronHttp(c);
   assert.equal(link.hostname, "[2001:db8::1]");
   assert.equal(link.username, inbound.protocol.protocol.user_id);
   assert.equal(link.searchParams.get("mode"), "packet-up");
@@ -150,4 +177,52 @@ test("证书就绪检查涵盖域名、有效期和私钥，并用缓存的 Rele
   }
   fs.writeFileSync(cfg.key, "incomplete");
   assert.equal(certificateReady(cfg), false);
+});
+
+test("实际 Ferron HTTP 回源保留路径，仅将指定路径转发到 Shoes", async t => {
+  const net = require("node:net");
+  const { once } = require("node:events");
+  const bin = name => path.join(__dirname, ".tmp", name);
+  if (!["shoes", "ferron"].every(name => fs.existsSync(bin(name)))) {
+    return t.skip("未缓存 Ferron 和 Shoes");
+  }
+  const dir = scratch(t);
+  const sockets = [net.createServer(), net.createServer()];
+  for (const socket of sockets) {
+    socket.listen(0, "127.0.0.1");
+    await once(socket, "listening");
+  }
+  const c = buildConfig({ ...argo, FERRON_HTTP_PORT: sockets[0].address().port,
+    XHTTP_PORT: sockets[1].address().port, XHTTP_PATH: "/api/data" }, undefined, dir);
+  for (const socket of sockets) socket.close();
+  const processes = [];
+  for (const [name, file, body] of [
+    ["shoes", "shoes.yaml", JSON.stringify(buildShoes(c))],
+    ["ferron", "ferron-http.kdl", buildFerronHttp(c)],
+  ]) {
+    fs.writeFileSync(path.join(dir, file), body);
+    const child = spawn(bin(name), name === "shoes" ? [file] : ["-c", file],
+      { cwd: dir, env: { HOME: dir }, stdio: "ignore" });
+    processes.push(child);
+    t.after(async () => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      const closed = once(child, "close");
+      child.kill();
+      await closed;
+    });
+  }
+  let status;
+  for (let i = 0; i < 60; i++) {
+    if (processes.some(child => child.exitCode !== null)) assert.fail("Ferron 或 Shoes 提前退出");
+    status = await probeXhttp(c.argo, c.httpPort);
+    if (status === "OK") break;
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.equal(status, "OK");
+  assert.equal(await probeXhttp(c.argo, c.argo.port), "OK");
+  assert.equal(await probeXhttp({ ...c.argo, route: "/api/data/session/0" }, c.httpPort), "OK");
+  assert.match(await probeXhttp({ ...c.argo, route: "/api/database" }, c.httpPort), /^HTTP 204/);
+  const home = await fetch(`http://127.0.0.1:${c.httpPort}/`, { signal: AbortSignal.timeout(3000) });
+  assert.equal(home.status, 200);
+  assert.equal(await home.text(), fs.readFileSync(path.join(c.site, "index.html"), "utf8"));
 });

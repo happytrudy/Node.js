@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const net = require("node:net");
 const crypto = require("node:crypto");
+const http = require("node:http");
 const https = require("node:https");
 const { pipeline } = require("node:stream/promises");
 const { setTimeout: sleep } = require("node:timers/promises");
@@ -11,7 +12,7 @@ const { spawn, execFileSync } = require("node:child_process");
 
 // 必填参数。环境变量优先。两组协议至少启用一组，双协议填齐五项。
 const REQUIRED = {
-  // 所有模式必填。Ferron 用于 DNS-01 的 Cloudflare 令牌，需相关区域的 Zone:Read 和 DNS:Edit。
+  // TUIC 必填。Ferron 用于 DNS-01 的 Cloudflare 令牌，需相关区域的 Zone:Read 和 DNS:Edit。
   CF_API_TOKEN: "",
   // TUIC 必填。服务器开放的 UDP 端口，留空或 0 关闭 TUIC。
   TUIC_PORT: "",
@@ -44,7 +45,7 @@ const OPTIONAL = {
   ARGO_CONNECTIONS: "4",
   // 隧道连接重试次数 1–30，短时波动先由 cloudflared 内部处理。
   ARGO_RETRIES: "8",
-  // Shoes 仅监听本机的 TCP 端口，不能与 Ferron 的 HTTPS 端口相同。
+  // Shoes 仅监听本机的 TCP 端口，不能与 Ferron 的 HTTP 或 HTTPS 端口相同。
   XHTTP_PORT: "8001",
   // XHTTP 请求路径，默认 /<UUID>-xhttp，可填写 /api/data 等固定路径。
   XHTTP_PATH: "",
@@ -58,10 +59,12 @@ const OPTIONAL = {
   XHTTP_BUFFER_MB: "64",
   // XHTTP 客户端连接的 Cloudflare 地址，默认 ARGO_DOMAIN，也可填指定 IP 或域名。
   CFIP: "",
-  // Cloudflare 边缘 HTTPS 端口。
+  // XHTTP 客户端连接 Cloudflare 边缘的 HTTP/3 端口，默认 UDP 443。
   CFPORT: "443",
 
-  // Ferron 的 HTTPS TCP 端口，默认跟随 TUIC_PORT，仅 Argo 时默认 443。
+  // Argo 的 Ferron HTTP 回源端口，仅监听 127.0.0.1，隧道服务地址默认 http://127.0.0.1:8080。
+  FERRON_HTTP_PORT: "8080",
+  // TUIC 直连域名的 Ferron HTTPS TCP 端口，默认跟随 TUIC_PORT。
   FERRON_HTTPS_PORT: "",
   // ACME 联系邮箱，可留空。
   ACME_EMAIL: "",
@@ -127,21 +130,23 @@ function buildConfig(env, identity = randomIdentity(), dir = DATA) {
   const argo = !!value("ARGO_DOMAIN");
   if (argo !== !!value("ARGO_AUTH")) throw new Error("ARGO_DOMAIN 与 ARGO_AUTH 必须同时填写");
   if (!tuic && !argo) throw new Error("至少启用 TUIC_PORT 或 ARGO_DOMAIN 与 ARGO_AUTH");
-  if (!value("CF_API_TOKEN")) throw new Error("Ferron DNS-01 需要 CF_API_TOKEN");
+  if (tuic && !value("CF_API_TOKEN")) throw new Error("Ferron DNS-01 需要 CF_API_TOKEN");
   const uuid = (value("UUID") || identity.uuid).toLowerCase();
   if (!/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/.test(uuid)) {
     throw new Error("UUID 必须是 UUID v4");
   }
-  const email = value("ACME_EMAIL");
-  if (email && !/^[^\s@{}"]+@[^\s@{}"]+$/.test(email)) throw new Error("ACME_EMAIL 格式错误");
-  const directory = value("ACME_DIRECTORY_URL");
-  if (!/^https:\/\/[^{}\s"]+$/i.test(directory) || !validUrl(directory)) {
-    throw new Error("ACME_DIRECTORY_URL 需要有效的 HTTPS 地址");
-  }
   const site = path.resolve(__dirname, value("SITE_ROOT"));
   if (/[{}\x00-\x1f]/.test(site + dir)) throw new Error("SITE_ROOT 或项目路径包含不支持的字符");
-  const config = { uuid, site, email, directory, dir };
+  const config = { uuid, site, dir };
   if (tuic) {
+    const email = value("ACME_EMAIL");
+    if (email && !/^[^\s@{}"]+@[^\s@{}"]+$/.test(email)) throw new Error("ACME_EMAIL 格式错误");
+    const directory = value("ACME_DIRECTORY_URL");
+    if (!/^https:\/\/[^{}\s"]+$/i.test(directory) || !validUrl(directory)) {
+      throw new Error("ACME_DIRECTORY_URL 需要有效的 HTTPS 地址");
+    }
+    config.email = email;
+    config.directory = directory;
     const domain = hostname(value("CERT_DOMAIN"), "CERT_DOMAIN");
     const password = value("TUIC_PASSWORD") || identity.password;
     if (/[\x00-\x1f\x7f]/.test(password)) throw new Error("TUIC_PASSWORD 不能含控制字符");
@@ -152,14 +157,15 @@ function buildConfig(env, identity = randomIdentity(), dir = DATA) {
       udpMode: choice("TUIC_UDP_MODE", ["quic", "native"]),
       cert: path.join(dir, domain + ".crt"), key: path.join(dir, domain + ".key"),
     };
+    config.httpsPort = value("FERRON_HTTPS_PORT") ? number("FERRON_HTTPS_PORT") : config.tuic.port;
   }
-  config.httpsPort = value("FERRON_HTTPS_PORT") ? number("FERRON_HTTPS_PORT") : config.tuic?.port || 443;
   if (argo) {
     const domain = hostname(value("ARGO_DOMAIN"), "ARGO_DOMAIN");
     const route = (value("XHTTP_PATH") || `/${uuid}-xhttp`).replace(/\/$/, "");
     if (!/^\/[a-zA-Z0-9._~/-]+$/.test(route) || route.slice(1).split("/").some(s => !s || s === "." || s === "..")) {
       throw new Error("XHTTP_PATH 需要有效的非根路径，例如 /api/data");
     }
+    config.httpPort = number("FERRON_HTTP_PORT");
     config.argo = {
       domain, route, port: number("XHTTP_PORT"),
       host: hostname(value("CFIP") || domain, "CFIP", true), edgePort: number("CFPORT"),
@@ -169,6 +175,8 @@ function buildConfig(env, identity = randomIdentity(), dir = DATA) {
       setup: number("XHTTP_SETUP_TIMEOUT", 5, 600), packet: number("XHTTP_PACKET_TIMEOUT", 10, 1800),
       buffer: number("XHTTP_BUFFER_MB", 8, 2048) * 1024 * 1024,
     };
+    if (config.httpPort === config.argo.port) throw new Error("FERRON_HTTP_PORT 不能与 XHTTP_PORT 相同");
+    if (config.httpPort === config.httpsPort) throw new Error("FERRON_HTTP_PORT 不能与 FERRON_HTTPS_PORT 相同");
     if (config.argo.port === config.httpsPort) throw new Error("XHTTP_PORT 不能与 FERRON_HTTPS_PORT 相同");
   }
   return config;
@@ -355,42 +363,50 @@ block_private_outbound = true
 `;
 }
 
-function buildFerron({ httpsPort, site, dir, email, directory, tuic, argo }) {
-  const lines = [
+// Ferron 2 的 listen_ip 对整个进程生效，两个实例分别绑定回环 HTTP 和公网 HTTPS。
+function buildFerronHttp({ httpPort, site, argo }) {
+  return `globals {
+  listen_ip "127.0.0.1"
+  default_http_port ${httpPort}
+  default_https_port #null
+  error_log_stderr #true
+  protocols "h1" "h2"
+  h2_initial_window_size 4194304
+  buffer_request #null
+  buffer_response #null
+  timeout ${(argo.setup + argo.packet) * 1000}
+}
+* {
+  auto_tls #false
+  root ${quote(site)}
+  location ${quote(argo.route)} remove_base=#false {
+    proxy "http://127.0.0.1:${argo.port}"
+    proxy_http2_only #true
+    proxy_keepalive #true
+  }
+}
+`;
+}
+
+function buildFerronHttps({ httpsPort, site, dir, email, directory, tuic }) {
+  return [
     "globals {",
     "  error_log_stderr #true",
     "  default_http_port #null",
     `  default_https_port ${httpsPort}`,
     '  protocols "h1" "h2"',
-    "  h2_initial_window_size 4194304",
-    "  buffer_request #null",
-    "  buffer_response #null",
-    `  timeout ${argo ? (argo.setup + argo.packet) * 1000 : 300000}`,
     "}",
-  ];
-  for (const domain of new Set([tuic?.domain, argo?.domain].filter(Boolean))) {
-    lines.push(
-      `${quote(domain)} {`,
-      `  root ${quote(site)}`,
-      "  auto_tls #true",
-      `  auto_tls_cache ${quote(path.join(dir, "acme"))}`,
-      `  auto_tls_directory ${quote(directory)}`,
-      '  auto_tls_challenge "dns-01" provider="cloudflare" api_key="{env:CF_API_TOKEN}"',
-    );
-    if (email) lines.push(`  auto_tls_contact ${quote(email)}`);
-    if (domain === tuic?.domain) lines.push(`  auto_tls_save_data ${quote(tuic.cert)} ${quote(tuic.key)}`);
-    if (domain === argo?.domain) {
-      lines.push(
-        `  location ${quote(argo.route)} remove_base=#false {`,
-        `    proxy "http://127.0.0.1:${argo.port}"`,
-        "    proxy_http2_only #true",
-        "    proxy_keepalive #true",
-        "  }",
-      );
-    }
-    lines.push("}");
-  }
-  return lines.join("\n") + "\n";
+    `${quote(tuic.domain)} {`,
+    `  root ${quote(site)}`,
+    "  auto_tls #true",
+    `  auto_tls_cache ${quote(path.join(dir, "acme"))}`,
+    `  auto_tls_directory ${quote(directory)}`,
+    '  auto_tls_challenge "dns-01" provider="cloudflare" api_key="{env:CF_API_TOKEN}"',
+    ...(email ? [`  auto_tls_contact ${quote(email)}`] : []),
+    `  auto_tls_save_data ${quote(tuic.cert)} ${quote(tuic.key)}`,
+    "}",
+    "",
+  ].join("\n");
 }
 
 function buildLinks({ uuid, tuic: t, argo: a }) {
@@ -404,7 +420,7 @@ function buildLinks({ uuid, tuic: t, argo: a }) {
   }
   if (a) {
     const query = new URLSearchParams({
-      encryption: "none", security: "tls", alpn: "h2", sni: a.domain, fp: "chrome",
+      encryption: "none", security: "tls", alpn: "h3", sni: a.domain, fp: "chrome",
       type: "xhttp", mode: a.mode, host: a.domain, path: a.route,
     });
     links.push(`vless://${uuid}@${uriHost(a.host)}:${a.edgePort}?${query}#Argo-XHTTP-Shoes`);
@@ -417,6 +433,39 @@ function tunnelArgs(a) {
     "tunnel", "--no-autoupdate", "--protocol", a.protocol, "--ha-connections", String(a.connections),
     "--retries", String(a.retries), "--grace-period", "5s", "run",
   ];
+}
+
+// Shoes 对普通 GET 可能返回 400/404。用带末尾斜杠的 OPTIONS 区分 XHTTP 和静态站点。
+function probeXhttp(argo, port) {
+  const origin = `https://${argo.domain}`;
+  return new Promise((resolve, reject) => {
+    const request = http.request({
+      hostname: "127.0.0.1", port,
+      method: "OPTIONS", path: argo.route + "/", agent: false,
+      headers: { Host: argo.domain, Origin: origin, "Access-Control-Request-Method": "POST" },
+      signal: AbortSignal.timeout(5000),
+    }, response => {
+      response.resume();
+      const ok = response.statusCode === 200 &&
+        response.headers["access-control-allow-origin"] === origin &&
+        response.headers["access-control-allow-methods"] === "POST";
+      resolve(ok ? "OK" : `HTTP ${response.statusCode}（未收到 Shoes 预检响应）`);
+    });
+    request.once("error", reject);
+    request.end();
+  }).catch(error => error.code || "请求失败");
+}
+
+function checkXhttpOrigin(manager, { argo, httpPort }) {
+  let last = "";
+  async function checkOnce() {
+    const [backend, origin] = await Promise.all([probeXhttp(argo, argo.port), probeXhttp(argo, httpPort)]);
+    const line = `[XHTTP 自检] Shoes :${argo.port} ${backend}，Ferron HTTP :${httpPort} ${origin}`;
+    if (last !== line) console.log(line);
+    last = line;
+    if (backend !== "OK" || origin !== "OK") manager.later(checkOnce, 15000);
+  }
+  manager.later(checkOnce, 2000);
 }
 
 function certificateReady(t, now = Date.now()) {
@@ -525,33 +574,42 @@ async function main() {
     fs.writeFileSync(path.join(c.site, "index.html"), '<!doctype html><meta charset="utf-8"><title>网站首页</title><h1>网站首页</h1>\n');
   }
   checkSite(c.site);
-  fs.mkdirSync(privateFile("acme"), { recursive: true, mode: 0o700 });
   // 仅传递运行所需的环境变量，两个 Cloudflare 令牌分别交给对应的子进程。
   const env = { PATH: process.env.PATH, HOME: DATA, LANG: "C.UTF-8" };
   for (const release of selectedReleases(c)) await install(release);
-  const ferron = privateFile("ferron.kdl");
+  const ferronHttp = privateFile("ferron-http.kdl");
+  const ferronHttps = privateFile("ferron.kdl");
   const shoes = privateFile("shoes.yaml");
   const iway = privateFile("iway.toml");
-  writePrivate(ferron, buildFerron(c));
   if (c.argo) {
+    writePrivate(ferronHttp, buildFerronHttp(c));
     // JSON 是 YAML 的子集，直接序列化避免路径和凭据破坏缩进。
     writePrivate(shoes, quote(buildShoes(c), null, 2) + "\n");
     check("shoes", ["check", shoes], env);
   }
-  if (c.tuic) writePrivate(iway, buildIway(c));
+  if (c.tuic) {
+    fs.mkdirSync(privateFile("acme"), { recursive: true, mode: 0o700 });
+    writePrivate(ferronHttps, buildFerronHttps(c));
+    writePrivate(iway, buildIway(c));
+  }
   const sub = path.join(__dirname, "sub.txt");
   writePrivate(sub, Buffer.from(buildLinks(c).join("\n")).toString("base64") + "\n");
-  console.log(`[订阅] 已写入 ${sub}，证书和隧道就绪后即可连接`);
+  console.log(`[订阅] 已写入 ${sub}`);
 
   const manager = supervisor();
   try {
-    manager.start("ferron", ["-c", ferron], { ...env, CF_API_TOKEN: input.CF_API_TOKEN.trim() });
     if (c.argo) {
-      console.log(`[Argo] 回源 https://127.0.0.1:${c.httpsPort}，Origin Server Name 设置为 ${c.argo.domain}，打开 HTTP/2 回源`);
+      console.log(`[XHTTP] 客户端通过 HTTP/3 连接 Cloudflare，请启用域名的 HTTP/3 并允许客户端访问 UDP ${c.argo.edgePort}`);
+      console.log(`[Argo] 固定隧道服务选择 HTTP，回源 http://127.0.0.1:${c.httpPort}，路径留空，关闭 HTTP/2 Origin`);
       manager.start("shoes", [shoes], env);
+      manager.start("ferron", ["-c", ferronHttp], env);
       manager.start("cloudflared", tunnelArgs(c.argo), { ...env, TUNNEL_TOKEN: input.ARGO_AUTH.trim() });
+      checkXhttpOrigin(manager, c);
     }
-    if (c.tuic) startTuic(manager, c.tuic, iway, env);
+    if (c.tuic) {
+      manager.start("ferron", ["-c", ferronHttps], { ...env, CF_API_TOKEN: input.CF_API_TOKEN.trim() });
+      startTuic(manager, c.tuic, iway, env);
+    }
   } catch (error) {
     manager.stop();
     throw error;
@@ -559,8 +617,8 @@ async function main() {
 }
 
 module.exports = {
-  buildConfig, buildShoes, buildIway, buildFerron, buildLinks, tunnelArgs,
-  selectedReleases, install, certificateReady, loadIdentity,
+  buildConfig, buildShoes, buildIway, buildFerronHttp, buildFerronHttps, buildLinks, tunnelArgs,
+  selectedReleases, install, certificateReady, loadIdentity, probeXhttp,
 };
 
 if (require.main === module) {
