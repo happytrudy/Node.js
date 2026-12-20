@@ -1,3 +1,7 @@
+## Argo XHTTP + Hysteria2
+
+[查看 VPS 部署步骤](Argo_XHTTP_HY2/README.md#首次部署)。运行 `node index.js` 下载组件、生成配置并试运行。测试通过后安装生成的 `argo.service`，由 systemd 直接启动 Rust `launcher`。支持 Linux amd64 和 arm64。
+
 ## QuicFuscate
 
 `QuicFuscat/` 提供官方发行包下载、Caddy 自动证书和高丢包线路默认配置，部署条件及必填参数见 `QuicFuscat/README.md`。

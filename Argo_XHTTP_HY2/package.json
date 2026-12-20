@@ -1,0 +1,16 @@
+{
+  "name": "argo-xhttp-hysteria2",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Xray VLESS over Argo XHTTP and sing-box Hysteria2 with Ferron-managed TLS",
+  "main": "index.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node index.js",
+    "test": "node --test tests/setup.test.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {}
+}

@@ -1,5 +1,6 @@
 mod config;
 mod install;
+mod setup;
 mod supervisor;
 use anyhow::{Context, Result, bail, ensure};
 use config::Config;
@@ -14,6 +15,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use supervisor::Mode;
 use tempfile::NamedTempFile;
 
 fn private_dir(path: &Path) -> Result<()> {
@@ -109,8 +111,12 @@ fn checked_json(c: &Config, name: &str, file: &str, json: serde_json::Value) -> 
 fn main() -> Result<()> {
     let mut offline = false;
     let mut check = false;
+    let mut setup_test = false;
+    let mut run_only = false;
     for arg in env::args().skip(1) {
         match arg.as_str() {
+            "--setup-test" => setup_test = true,
+            "--run-only" => run_only = true,
             "--offline" => offline = true,
             "--check" => check = true,
             "--version" => {
@@ -119,7 +125,7 @@ fn main() -> Result<()> {
             }
             "--help" => {
                 println!(
-                    "launcher [--offline] [--check]\n--offline  只复用本地程序，跳过更新与公网 IP 查询\n--check    仅检查环境变量和配置，不写文件、不启动服务"
+                    "launcher [--offline] [--check] | --setup-test [--offline] | --run-only\n--setup-test  从标准输入读取安装配置并试运行\n--run-only    仅守护已安装的服务\n--offline  只复用本地程序，跳过更新与公网 IP 查询\n--check    仅检查环境变量和配置，不写文件、不启动服务"
                 );
                 return Ok(());
             }
@@ -131,9 +137,20 @@ fn main() -> Result<()> {
         .context("无法确定程序目录")?
         .to_owned();
     env::set_current_dir(&root)?;
-    let vars: HashMap<_, _> = env::vars_os()
-        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-        .collect();
+    ensure!(
+        !(run_only && (setup_test || offline || check) || setup_test && check),
+        "启动模式冲突"
+    );
+    let state = root.join(".tmp/launcher.json");
+    let mut vars: HashMap<String, String> = if setup_test {
+        serde_json::from_reader(io::stdin().lock().take(1 << 20)).context("安装配置无效")?
+    } else if run_only {
+        serde_json::from_reader(File::open(&state).context("请先运行 node index.js")?)?
+    } else {
+        env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .collect()
+    };
     let host = nix::unistd::gethostname()?;
     let mut c = Config::parse(
         &root,
@@ -150,7 +167,7 @@ fn main() -> Result<()> {
             eprintln!("[安全提示] {key} 正按主机名派生，建议设置独立随机值后更新订阅");
         }
     }
-    drop(vars);
+
     if let Some(p) = c.https {
         eprintln!(
             "[Ferron] HTTPS https://{}:{p}，HTTP/1.1、HTTP/2 TCP",
@@ -181,28 +198,46 @@ fn main() -> Result<()> {
         private_dir(&c.data.join("ferron-tls"))?;
     }
     init_tls()?;
+    if run_only {
+        setup::verify_files(&c)?;
+        drop(vars);
+        return supervisor::run(&c, Mode::Installed);
+    }
     install::prepare(&c, offline)?;
     if c.hy2.is_some() && c.address.is_empty() {
         c.address =
             if offline { None } else { install::public_ip() }.unwrap_or_else(|| c.domain.clone());
     }
+    if setup_test {
+        // 固定首次生成的凭据，系统主机名变化时继续使用安装时的配置。
+        vars.insert("UUID".into(), c.uuid.clone());
+        vars.insert("HY2_PASSWORD".into(), c.password.clone());
+        vars.insert("SERVER_IP".into(), c.address.clone());
+        return setup::test(&c, &state, &vars);
+    }
+    drop(vars);
+    configure(&c)?;
+    supervisor::run(&c, Mode::Standalone)
+}
+
+fn configure(c: &Config) -> Result<()> {
     if c.http.is_some() {
-        checked_json(&c, "xy", "xray.json", c.xray_json())?;
+        checked_json(c, "xy", "xray.json", c.xray_json())?;
     }
     if c.hy2.is_some() {
-        checked_json(&c, "sb", "hy2-client.json", c.client_json())?;
+        checked_json(c, "sb", "hy2-client.json", c.client_json())?;
     } else {
         remove(&c.data.join("hy2-client.json"))?;
     }
     write(&c.data.join("ferron.kdl"), c.ferron())?;
-    let sub = root.join("sub.txt");
+    let sub = c.data.parent().unwrap().join("sub.txt");
     if let Some(body) = c.subscription() {
         write(&sub, body)?;
         eprintln!("[订阅] 已写入 {}", sub.display());
     } else {
         remove(&sub)?;
     }
-    supervisor::run(&c)
+    Ok(())
 }
 
 // Keep the same lightweight provider for the two statically linked musl targets.

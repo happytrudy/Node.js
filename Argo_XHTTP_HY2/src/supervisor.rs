@@ -1,4 +1,4 @@
-use crate::{Config, checked_json, command, private_dir, remove, write};
+use crate::{Config, checked_json, command, private_dir, remove, run_checked, write};
 use anyhow::{Context, Result, ensure};
 use nix::{
     sys::signal::{Signal, kill},
@@ -55,11 +55,19 @@ fn edge_name(code: &str) -> &str {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mode {
+    Standalone,
+    Trial,
+    Installed,
+}
+
 struct Service {
     label: &'static str,
     cmd: Command,
     child: Option<Child>,
     next: Instant,
+    connected: Arc<AtomicBool>,
 }
 impl Service {
     fn new(label: &'static str, cmd: Command) -> Self {
@@ -68,7 +76,49 @@ impl Service {
             cmd,
             child: None,
             next: Instant::now(),
+            connected: Arc::new(AtomicBool::new(false)),
         }
+    }
+    // 只检查本次启动的子进程持有的监听套接字，避免旧进程占用端口时误报成功。
+    fn ready(&self, c: &Config) -> bool {
+        let Some(child) = &self.child else {
+            return false;
+        };
+        let (protocol, port, state) = match self.label {
+            "Argo" => return self.connected.load(Ordering::Relaxed),
+            "Ferron HTTPS" => ("tcp", c.https.unwrap(), "0A"),
+            "Ferron HTTP" => ("tcp", c.http.unwrap(), "0A"),
+            "Xray" => ("tcp", c.xray, "0A"),
+            "sing-box" => ("udp", c.hy2.unwrap(), "07"),
+            _ => return false,
+        };
+        let Ok(fds) = fs::read_dir(format!("/proc/{}/fd", child.id())) else {
+            return false;
+        };
+        let sockets: Vec<_> = fds
+            .flatten()
+            .filter_map(|entry| fs::read_link(entry.path()).ok())
+            .collect();
+        let suffix = format!(":{port:04X}");
+        ["", "6"].iter().any(|family| {
+            let Ok(table) = fs::File::open(format!("/proc/net/{protocol}{family}")) else {
+                return false;
+            };
+            BufReader::new(table)
+                .lines()
+                .map_while(Result::ok)
+                .skip(1)
+                .any(|line| {
+                    let mut fields = line.split_whitespace();
+                    fields.nth(1).is_some_and(|local| local.ends_with(&suffix))
+                        && fields.nth(1) == Some(state)
+                        && fields.nth(5).is_some_and(|inode| {
+                            sockets
+                                .iter()
+                                .any(|s| s == Path::new(&format!("socket:[{inode}]")))
+                        })
+                })
+        })
     }
     fn signal(&self, sig: Signal) -> Result<()> {
         if let Some(p) = &self.child {
@@ -76,11 +126,12 @@ impl Service {
         }
         Ok(())
     }
-    fn poll(&mut self) -> Result<()> {
+    fn poll(&mut self, testing: bool) -> Result<()> {
         if let Some(p) = &mut self.child {
             if let Some(status) = p.try_wait()? {
-                eprintln!("[{}] 退出 ({status})，3 秒后重启", self.label);
                 self.child = None;
+                ensure!(!testing, "[{}] 试运行时退出 ({status})", self.label);
+                eprintln!("[{}] 退出 ({status})，3 秒后重启", self.label);
                 self.next = Instant::now() + Duration::from_secs(3);
             }
         } else if Instant::now() >= self.next {
@@ -88,8 +139,13 @@ impl Service {
             let mut p = self.cmd.spawn()?;
             if let Some(log) = p.stderr.take() {
                 // 仅提取连接事件，避免将 cloudflared 的完整参数和日志写入控制台。
+                let connected = self.connected.clone();
+                connected.store(false, Ordering::Relaxed);
                 thread::spawn(move || {
                     for line in BufReader::new(log).lines().map_while(Result::ok) {
+                        if line.contains("Registered tunnel connection") {
+                            connected.store(true, Ordering::Relaxed);
+                        }
                         if let Some(code) = line.split_whitespace().find_map(|s| {
                             s.strip_prefix("location=")
                                 .or_else(|| s.strip_prefix("region="))
@@ -131,7 +187,7 @@ fn validate_pair(domain: &str, chain: &[u8], key: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn switch(live: &Path, target: &Path) -> Result<()> {
+pub(crate) fn switch(live: &Path, target: &Path) -> Result<()> {
     let staging = live.with_extension("next");
     remove(&staging)?;
     symlink(target, &staging)?;
@@ -139,17 +195,29 @@ fn switch(live: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-// 只发布完整且匹配的证书对。配置检查失败时恢复原链接。
-fn refresh(c: &Config, service: &Service, generation: &mut Option<[u8; 32]>) -> Result<bool> {
+fn read_pair(c: &Config) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
     let dir = c.data.join("ferron-tls");
     let crt = dir.join(format!("{}.crt", c.domain));
     let pem = dir.join(format!("{}.key", c.domain));
     if !crt.try_exists()? || !pem.try_exists()? {
-        return Ok(false);
+        return Ok(None);
     }
     let chain = fs::read(crt)?;
     let key = fs::read(pem)?;
     validate_pair(&c.domain, &chain, &key)?;
+    Ok(Some((chain, key)))
+}
+
+// 只发布完整且匹配的证书对。配置检查失败时恢复原链接。
+fn refresh(
+    c: &Config,
+    service: &Service,
+    generation: &mut Option<[u8; 32]>,
+    installed: bool,
+) -> Result<bool> {
+    let Some((chain, key)) = read_pair(c)? else {
+        return Ok(false);
+    };
     let hash: [u8; 32] = Sha256::new()
         .chain_update(&chain)
         .chain_update(&key)
@@ -174,7 +242,14 @@ fn refresh(c: &Config, service: &Service, generation: &mut Option<[u8; 32]>) -> 
     write(&dest.join("fullchain.pem"), chain)?;
     write(&dest.join("privkey.pem"), key)?;
     switch(&live, Path::new(next))?;
-    if let Err(e) = checked_json(c, "sb", "sing-box.json", c.server_json(&live)) {
+    let check = if installed {
+        let mut cmd = command(&c.data.join("sb"));
+        cmd.args(["check", "-c"]).arg(c.data.join("sing-box.json"));
+        run_checked(&mut cmd, 30, false).map(|_| ())
+    } else {
+        checked_json(c, "sb", "sing-box.json", c.server_json(&live))
+    };
+    if let Err(e) = check {
         match old {
             Some(previous) => switch(&live, &previous)?,
             None => remove(&live)?,
@@ -249,7 +324,7 @@ fn shutdown(group: &mut [Service]) {
     }
 }
 
-pub fn run(c: &Config) -> Result<()> {
+pub fn run(c: &Config, mode: Mode) -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     for sig in [SIGTERM, SIGINT] {
         flag::register(sig, stop.clone())?;
@@ -261,6 +336,22 @@ pub fn run(c: &Config) -> Result<()> {
         sing.args(["run", "-c"]).arg(c.data.join("sing-box.json"));
         group.push(Service::new("sing-box", sing));
     }
+    let result = monitor(c, &mut group, sing_index, &stop, mode);
+    shutdown(&mut group);
+    result
+}
+
+fn monitor(
+    c: &Config,
+    group: &mut [Service],
+    sing_index: usize,
+    stop: &AtomicBool,
+    mode: Mode,
+) -> Result<()> {
+    let testing = mode == Mode::Trial;
+    let started = Instant::now();
+    let mut certificate_ready = c.https.is_none() || c.hy2.is_some();
+    let mut stable = None;
     let mut generation = None;
     // Allow Ferron to export its cached certificate before checking the previous files.
     let mut next_check = Instant::now() + Duration::from_secs(1);
@@ -270,13 +361,21 @@ pub fn run(c: &Config) -> Result<()> {
             if i == sing_index && generation.is_none() {
                 continue;
             }
-            if let Err(e) = svc.poll() {
+            if let Err(e) = svc.poll(testing) {
+                if testing {
+                    return Err(e).with_context(|| format!("{} 启动失败", svc.label));
+                }
                 eprintln!("[{}] {e:#}", svc.label);
             }
         }
         if c.hy2.is_some() && Instant::now() >= next_check {
             let first = generation.is_none();
-            let result = refresh(c, &group[sing_index], &mut generation);
+            let result = refresh(
+                c,
+                &group[sing_index],
+                &mut generation,
+                mode == Mode::Installed,
+            );
             let ready = matches!(result, Ok(true));
             if !ready && Instant::now() >= next_log {
                 match result {
@@ -287,9 +386,31 @@ pub fn run(c: &Config) -> Result<()> {
             }
             next_check = Instant::now() + Duration::from_secs(if ready && !first { 60 } else { 5 });
         }
+        if testing {
+            // 仅开启隧道和 HTTPS 时也要等待证书。HY2 会在 refresh 中校验。
+            if !certificate_ready && Instant::now() >= next_check {
+                certificate_ready = read_pair(c).is_ok_and(|pair| pair.is_some());
+                next_check = Instant::now() + Duration::from_secs(5);
+            }
+            let waiting = group
+                .iter()
+                .find(|s| !s.ready(c))
+                .map(|s| s.label)
+                .or_else(|| (!certificate_ready).then_some("HTTPS 证书"));
+            if let Some(label) = waiting {
+                stable = None;
+                ensure!(
+                    started.elapsed() < Duration::from_secs(180),
+                    "试运行超时，{label} 未就绪，请检查端口、证书或隧道令牌"
+                );
+            } else if stable.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(2) {
+                eprintln!("[安装] 试运行通过，正在停止测试进程");
+                return Ok(());
+            }
+        }
         thread::sleep(Duration::from_millis(250));
     }
-    shutdown(&mut group);
+    ensure!(!testing, "试运行已取消");
     Ok(())
 }
 
@@ -351,7 +472,7 @@ mod tests {
         let sb = c.data.join("sb");
         let svc = Service::new("sing-box", command(&sb));
         let mut generation = None;
-        assert!(!refresh(&c, &svc, &mut generation)?);
+        assert!(!refresh(&c, &svc, &mut generation, false)?);
         let generate = || -> Result<()> {
             let status = Command::new("openssl")
                 .args([
@@ -387,18 +508,18 @@ mod tests {
             Ok(())
         };
         checker(0)?;
-        assert!(refresh(&c, &svc, &mut generation)?);
+        assert!(refresh(&c, &svc, &mut generation, false)?);
         let old = fs::read_link(&live)?;
-        assert!(refresh(&c, &svc, &mut generation)?);
+        assert!(refresh(&c, &svc, &mut generation, false)?);
         assert_eq!(fs::read_link(&live)?, old);
         generate()?;
         assert!(validate_pair(&c.domain, &first, &fs::read(&key)?).is_err());
         checker(1)?;
-        assert!(refresh(&c, &svc, &mut generation).is_err());
+        assert!(refresh(&c, &svc, &mut generation, false).is_err());
         assert_eq!(fs::read_link(&live)?, old);
         assert_eq!(fs::read(live.join("fullchain.pem"))?, first);
         checker(0)?;
-        assert!(refresh(&c, &svc, &mut generation)?);
+        assert!(refresh(&c, &svc, &mut generation, false)?);
         assert_ne!(fs::read_link(&live)?, old);
         assert_eq!(fs::read(live.join("fullchain.pem"))?, fs::read(&cert)?);
         assert_eq!(
@@ -412,14 +533,14 @@ mod tests {
         let mut cmd = command(Path::new("/bin/sleep"));
         cmd.arg("30");
         let mut s = Service::new("test", cmd);
-        s.poll()?;
+        s.poll(false)?;
         let first = s.child.as_ref().unwrap().id();
         s.signal(Signal::SIGTERM)?;
         s.child.as_mut().unwrap().wait()?;
-        s.poll()?;
+        s.poll(false)?;
         assert!(s.child.is_none() && s.next > Instant::now());
         s.next = Instant::now();
-        s.poll()?;
+        s.poll(false)?;
         assert_ne!(s.child.as_ref().unwrap().id(), first);
         shutdown(std::slice::from_mut(&mut s));
         assert!(s.child.as_mut().unwrap().try_wait()?.is_some());

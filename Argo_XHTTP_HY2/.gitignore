@@ -7,3 +7,6 @@ node_modules/
 /target/
 /launcher
 /dist/
+
+/argo.service
+/argo.services
