@@ -2,3 +2,8 @@
 sub.txt
 node_modules/
 *.part
+*.env
+
+/target/
+/launcher
+/dist/
