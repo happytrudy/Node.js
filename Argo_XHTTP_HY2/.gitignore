@@ -3,10 +3,4 @@ sub.txt
 node_modules/
 *.part
 *.env
-
-/target/
-/launcher
-/dist/
-
-/argo.service
-/argo.services
+/s6_services/

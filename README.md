@@ -1,6 +1,6 @@
 ## Argo XHTTP + Hysteria2
 
-[查看 VPS 部署步骤](Argo_XHTTP_HY2/README.md#首次部署)。运行 `node index.js` 下载组件、生成配置并试运行。测试通过后安装生成的 `argo.service`，由 systemd 直接启动 Rust `launcher`。支持 Linux amd64 和 arm64。
+[查看 VPS 部署步骤](Argo_XHTTP_HY2/README.md#首次部署)。填写 `index.js` 顶部配置后运行 `node index.js`，每次都会检查程序、生成配置并启动服务，同时生成可供 s6-overlay 使用的 `s6_services/`。支持 Linux amd64 和 arm64。
 
 ## QuicFuscate
 

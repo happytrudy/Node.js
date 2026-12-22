@@ -1,10 +1,16 @@
 # Argo_XHTTP_HY2
 
-**安装时运行 `node index.js`，日常运行由 systemd 直接启动 Rust `launcher`。** 安装器下载组件、生成配置并试运行，测试通过后停止所有测试进程。你可以检查生成的服务文件，再决定何时上线。无需 `npm install`，也无需在 VPS 编译 Rust。
+在 `index.js` 顶部填写配置，每次运行同一条命令。
+
+```sh
+node index.js
+```
+
+程序会检查并按需下载二进制文件，重新生成配置、订阅和 `s6_services/`，然后在前台启动并管理各项服务。按 Ctrl+C 停止。修改配置后，停止旧进程再运行同一条命令即可。无需 npm 安装依赖、环境文件或独立启动器。
 
 ## 首次部署
 
-以下以使用 systemd 的 Debian 12/13 或 Ubuntu 24.04、Linux amd64/arm64 为例。用 root 执行管理命令，安装测试和正式服务使用独立账户。已有旧版部署请先阅读[更新或迁移](#更新或迁移)。
+支持 Linux amd64 和 arm64，使用 Node.js 18 或更高版本。以下用 Debian 或 Ubuntu 举例。
 
 ### 1. 准备域名和网络
 
@@ -23,7 +29,7 @@
 
 ```sh
 apt-get update
-apt-get install -y git nodejs ca-certificates musl openssl curl nano
+apt-get install -y git nodejs ca-certificates musl openssl curl nano tar gzip
 node --version
 uname -m
 git clone --depth 1 --filter=blob:none --sparse --branch main \
@@ -33,122 +39,79 @@ git sparse-checkout set Argo_XHTTP_HY2
 cd Argo_XHTTP_HY2
 ```
 
-确认 Node.js 为 18 或更高版本，架构为 `x86_64` 或 `aarch64`。保留 `prebuilt/` 和 `site/`。安装器会选择对应架构的启动器，解压并校验 SHA-256。使用单架构部署包时直接解压到最终目录，包内已附带 `launcher`，跳过 Git 命令。
+### 3. 填写配置并运行
 
-### 3. 创建运行账户并填写配置
-
-在项目目录执行以下命令。目录的粘滞位保护 root 拥有的源码，运行账户可以创建自己的配置文件。
+用有目录写权限和端口绑定权限的账户执行。绑定 443 需要相应权限，也可以选择允许当前账户使用的高端口。
 
 ```sh
-id argo-xhttp-hy2 >/dev/null 2>&1 || useradd --system --user-group \
-  --no-create-home --home-dir "$PWD" --shell /usr/sbin/nologin argo-xhttp-hy2
-chown root:argo-xhttp-hy2 .
-chmod 1770 .
-if [ ! -e /etc/argo-xhttp-hy2.env ]; then
-  install -m 0600 argo-xhttp-hy2.env.example /etc/argo-xhttp-hy2.env
-fi
+chmod 600 index.js
 openssl rand -hex 32
 cat /proc/sys/kernel/random/uuid
-nano /etc/argo-xhttp-hy2.env
-```
-
-把上面两条生成命令的输出分别填入 `HY2_PASSWORD` 和 `UUID`。迁移时沿用原值。环境文件每行一个变量，不加 `export`。以下为双协议示例，保存前替换域名和所有占位值。
-
-```ini
-CERT_DOMAIN=hy2.example.com
-CF_API_TOKEN=替换为DNS令牌
-HY2_PORT=443
-HY2_PASSWORD=替换为随机密码
-ARGO_AUTH=替换为固定隧道令牌
-ARGO_DOMAIN=tunnel.example.com
-UUID=替换为UUIDv4
-FERRON_HTTP_PORT=8080
-XHTTP_PORT=8001
-```
-
-只用 HY2 时留空 `ARGO_AUTH` 和 `ARGO_DOMAIN`。只用 Tunnel 时设 `HY2_PORT=0`，留空 `CERT_DOMAIN` 和 `CF_API_TOKEN`。替换示例首页时，只把公开内容放入 `site/`。
-
-### 4. 安装并试运行
-
-以下命令用独立账户执行一次 `node index.js`，从上一步的环境文件读取配置，并授予试运行绑定 443 端口所需的权限。等待命令结束后再继续。
-
-```sh
-systemd-run --wait --pipe --collect \
-  --uid=argo-xhttp-hy2 --gid=argo-xhttp-hy2 --working-directory="$PWD" \
-  -p EnvironmentFile=/etc/argo-xhttp-hy2.env \
-  -p AmbientCapabilities=CAP_NET_BIND_SERVICE \
-  /usr/bin/node index.js
-```
-
-**沿用原来的直接启动方式**也可以。如果当前账户能写项目目录、读取网站并绑定所选端口，可以直接填写 `index.js` 顶部的 `REQUIRED`、`OPTIONAL` 或导出同名环境变量，然后只执行下面这一条命令。两种方式任选其一。
-
-```sh
+nano index.js
 node index.js
 ```
 
-直接运行时不会自动加载 `/etc/argo-xhttp-hy2.env`。环境变量优先于脚本内的值。请勿提交含真实凭据的脚本。生成的服务沿用运行 Node.js 的 UID 和 GID，直接用 root 运行会使正式服务也使用 root。
+直接修改顶部 `REQUIRED` 和 `OPTIONAL` 中已有的字段，保留引号和逗号。前两条生成命令的输出可分别用作 `HY2_PASSWORD` 和 `UUID`。已有部署请沿用原值。请勿提交含真实凭据的脚本。
 
-试运行会检查本次启动的组件是否监听对应端口。启用 HTTPS 时等待有效证书，启用 Tunnel 时等待 cloudflared 注册连接。启动测试阶段最长等待 180 秒，全部就绪并持续 2 秒后停止测试进程。看到 `试运行已结束` 后再安装服务。若出现错误，请先排查原因，不要使用上次遗留的服务文件继续安装。
+- 双协议填写 `CF_API_TOKEN`、`CERT_DOMAIN`、`HY2_PORT` 和 `ARGO_AUTH`。要生成 XHTTP 订阅，再填 `ARGO_DOMAIN`。
+- 只用 HY2 时留空 `ARGO_AUTH` 和 `ARGO_DOMAIN`。
+- 只用 Tunnel 时可以仅填写 `ARGO_AUTH`，使用本机 HTTP 网站作为回源。
+- 为兼容已有部署，非空的同名环境变量仍可覆盖脚本值。无需重复填写。
 
-成功后会生成以下文件。
+### 4. 验证与订阅
 
-| 文件 | 用途 |
+启用 Tunnel 后，在另一个终端检查本机 HTTP 站点。按实际端口替换 8080。订阅包含凭据，只在自己的终端查看。
+
+```sh
+curl -fsS http://127.0.0.1:8080/
+base64 -d sub.txt
+```
+
+`.tmp/` 保存程序、配置、令牌和证书。请持久化该目录并限制访问。只在 `site/` 放公开内容。
+
+## s6-overlay（可选）
+
+脚本固定生成在与 `index.js` 同级的 `s6_services/` 下。从其他目录调用也会写到这里。若只想生成脚本交给 s6 管理，在最终运行路径执行以下命令。该模式会准备程序和配置，然后退出。
+
+```sh
+node index.js --generate-only
+```
+
+在已使用 s6-overlay 的容器中，可以在启动 `/init` 前把生成的服务目录复制到 `/etc/services.d/`。容器内的项目绝对路径和权限必须与生成时一致。保留项目的 `.tmp/` 和网站目录。不要同时用 Node.js 和 s6 管理同一组服务。
+
+```sh
+mkdir -p /etc/services.d
+cp -a s6_services/* /etc/services.d/
+```
+
+| 服务目录 | 运行程序 |
 | --- | --- |
-| `argo.service`、`argo.services` | 两份内容相同的 systemd 单元文件。安装时使用单数后缀 `.service`。文件包含绝对路径，不包含令牌。 |
-| `.tmp/launcher.json` | Rust 运行所需的配置和凭据，权限为 0600，请勿公开。 |
-| `.tmp/ferron.kdl`、`.tmp/xray.json`、`.tmp/sing-box.json` | 启用组件的配置文件。 |
-| `sub.txt`、`.tmp/hy2-client.json` | 按配置生成的订阅和客户端配置。 |
+| `ferron` | 单个 Ferron 进程，按配置提供公网 HTTPS 和本机 HTTP 回源 |
+| `xray` | Xray |
+| `cloudflared` | Cloudflare Tunnel |
+| `sing-box` | Hysteria2 |
 
-安装命令不会修改 `/etc` 或启用服务。端口冲突、子进程退出、等待超时或收到中断信号时，试运行会停止并以非零状态退出。失败时恢复之前的配置和订阅，已下载的程序和证书缓存会保留。
-
-### 5. 启用 systemd 并设置开机启动
-
-在安装成功的项目目录中，以 root 运行以下命令。首次从旧版迁移时，先停止旧服务，避免两个服务使用相同端口。新流程使用生成的 `argo.service`。请检查 `User`、`Group`、`WorkingDirectory` 和 `ExecStart`，确认路径和账户正确。无需同时安装旧版的 `system.service`。
+只生成已启用的服务。每个目录都有可执行的 `run`、`pause`、`resume`。s6 运行 `run` 后直接管理对应程序，无需 Node.js 常驻。脚本不写入令牌明文。暂停会保留进程、内存和占用的端口，恢复后继续运行。
 
 ```sh
-cat argo.service
-systemd-analyze verify "$PWD/argo.service"
-install -m 0644 argo.service /etc/systemd/system/argo.service
-systemctl daemon-reload
-systemctl enable --now argo.service
-systemctl status argo.service --no-pager
-journalctl -u argo.service -n 50 --no-pager
+./s6_services/xray/pause
+./s6_services/xray/resume
 ```
 
-systemd 直接运行 `launcher --run-only`，读取本地配置，无需 Node.js，不检查更新、不下载程序、不重新查询公网 IP 或生成订阅。Rust 负责子进程管理和证书轮换。正常重启使用 `systemctl restart argo.service`。
-
-### 6. 验证服务并获取订阅
+以上操作也适用于前台 Node.js 管理的进程。如果需要完整停止和重新启动 s6 服务，可在容器内执行以下命令。
 
 ```sh
-systemctl is-active argo.service
-systemctl is-enabled argo.service
-systemctl show -p MainPID -p ExecStart -p MemoryCurrent argo.service
+s6-svc -d /run/service/xray
+s6-svc -u /run/service/xray
 ```
 
-预期状态分别为 `active` 和 `enabled`，启动命令包含 `launcher --run-only`。`MemoryCurrent` 统计整个服务组。启用 Tunnel 后可在 VPS 上执行 `curl -fsS http://127.0.0.1:8080/` 查看首页。再从外部网络分别访问配置的域名，并用客户端测试实际连接。
-
-在项目目录内执行以下命令查看订阅。解码结果中含有密码和 UUID，只在自己的终端查看。仅启用隧道且留空 `ARGO_DOMAIN` 时不会生成订阅。
-
-```sh
-if [ -f sub.txt ]; then
-  base64 -d sub.txt
-  printf '\n'
-fi
-```
-
-| 遇到的问题 | 先检查 |
-| --- | --- |
-| 端口占用 | 用 `ss -lntup` 核对监听进程，确认旧启动器和旧服务都已停止。 |
-| 等待证书超时 | 核对 `CERT_DOMAIN`、DNS 令牌的区域权限和颁发机构连通性。 |
-| 隧道注册失败 | 核对 `ARGO_AUTH` 是否为正确的隧道令牌，以及出站 UDP 7844 是否可用。 |
-| 启动后访问异常 | 查看 `journalctl -u argo.service -n 100 --no-pager`，核对目录权限、网站目录和 Tunnel 回源地址。 |
+从双进程版升级时，重新生成会清理项目内旧的 `ferron-http`、`ferron-https` 脚本及旧令牌。若之前已复制到 `/etc/services.d/`，请移除其中的这两个旧目录，复制新的服务定义后重启容器。修改项目路径后也需重新生成。
 
 ## 更新或迁移
 
-- 从旧版升级时，保留原来的 `.tmp/`、网站和凭据。先备份旧版 `index.js` 中填写的参数，再换成新版文件。用原来的 UUID、密码和路径可避免更换订阅。旧版 systemd 服务若名为 `argo-xhttp-hy2.service`，请先执行 `systemctl disable --now argo-xhttp-hy2.service`。
-- 修改环境文件后，单独重启服务不会读取新值。执行 `systemctl stop argo.service`，按第 4 步用原方式重新试运行，成功后执行 `systemctl start argo.service`。迁移目录或更换账户后，确认运行账户可读写 `.tmp/` 和 `sub.txt`，再按第 5 步重新安装单元。
-- 已有完整程序时可以运行 `node index.js --offline`，跳过下载、更新和公网 IP 查询。未提供 `SERVER_IP` 时使用 `CERT_DOMAIN`。此选项仍会试运行服务，Cloudflare Tunnel 注册和证书签发仍需联网。
-- 原有独立启动方式 `./launcher`、`./launcher --check` 和 `./launcher --offline` 仍可用，使用当前环境变量。请勿在同一目录内与新服务混用，避免覆盖配置。
+- 旧版部署先停止旧服务并取消开机启动。保留 `.tmp/`、网站和已填写的参数。升级前备份脚本，将原参数填回新版顶部，之后只需运行 `node index.js`。
+- 程序齐全时可以用 `node index.js --offline` 跳过更新和公网 IP 查询。也可与 `--generate-only` 合用。未指定 `SERVER_IP` 时离线模式使用 `CERT_DOMAIN`。证书申请和隧道连接仍需联网。
+- 单个子进程异常退出后，Node.js 会在约 3 秒后重启它。若反复启动失败，请核对配置、目录权限及端口占用情况。
 
 ## 从 Caddy 升级
 
@@ -179,7 +142,7 @@ fi
 | `ACME_EMAIL` | 留空 | Ferron 申请证书的联系邮箱。 |
 | `ACME_DIRECTORY_URL` | `https://acme-v02.api.letsencrypt.org/directory` | 所有站点的 ACME 服务地址。 |
 | `FERRON_HTTPS_PORT` | 跟随 HY2 端口，仅隧道时为 `443` | Ferron 的 TCP 端口，可与 HY2 的 UDP 端口同号。 |
-| `FERRON_HTTP_PORT` | `8080` | 仅在启用 Argo 时监听 `127.0.0.1`，与 HTTPS、Xray 的 TCP 端口互不相同。 |
+| `FERRON_HTTP_PORT` | `8080` | 仅启用 Argo 时使用。回源地址为 `127.0.0.1`，与 HTTPS、Xray 的 TCP 端口互不相同。请用防火墙阻止外部访问。 |
 | `SITE_ROOT` | `site` | Ferron 和 HY2 共用的公开静态目录，仅放可公开的文件。 |
 | `ARGO_DOMAIN` | 留空 | 公网隧道域名，仅用于生成 XHTTP 订阅中的 SNI 和 Host。留空仍可运行隧道，跳过 XHTTP 链接。 |
 | `ARGO_PROTOCOL` | `quic` | 隧道传输协议，当前仅支持 QUIC。 |
@@ -219,12 +182,16 @@ fi
 
 ## 回源、续期和更新
 
-Ferron 2 的 `listen_ip` 作用于整个进程。双入口使用两个 Ferron 实例，启动器只生成一份 `.tmp/ferron.kdl`。实例通过 `--config-string` 引用该文件并选择不同的配置段。请通过启动器运行，单独用 `-c` 加载片段文件不会启动完整站点。
+Node.js 和 s6 均启动一个 Ferron 进程，通过 `-c` 加载完整的 `.tmp/ferron.kdl`。暂停或重启 `ferron` 会同时影响两个入口。
+
+Ferron 2 的 `listen_ip` 作用于整个进程。仅启用 HTTP 时绑定 `127.0.0.1`。同时启用 HTTP 和 HTTPS 时，两个端口都监听所有网卡，HTTP 站点只匹配目标地址和来源均为 `127.0.0.1` 的请求。**请在防火墙阻止外部访问 HTTP 回源端口，容器不要发布该端口。**
 
 | 入口 | 处理方式 |
 | --- | --- |
-| 公网 HTTPS | 只提供静态文件。仅此实例接收 Cloudflare DNS 令牌。 |
+| 公网 HTTPS | 只提供静态文件。启用 HTTPS 时 Ferron 才读取 Cloudflare DNS 令牌。 |
 | 本机 HTTP | 提供相同的静态文件。仅 `XHTTP_PATH` 及其子路径由 Ferron 通过本机 HTTP/2 明文连接转发到 Xray。 |
+
+Xray 的 XHTTP 入站只监听 `127.0.0.1`，并在 `streamSettings.sockopt.trustedXForwardedFor` 中配置 `X-Forwarded-For` 和 `CF-Connecting-IP`。Xray 26.11.9 根据这些头是否存在决定是否采用 `X-Forwarded-For` 的首个 IP。Ferron 默认会把 `X-Forwarded-For` 改写为与它连接的对端地址，因此 Xray 记录的地址可能仍为 `127.0.0.1`。
 
 在 Cloudflare Tunnel 后台保留公网路由，配置全路径回源。cloudflared 必须与 Ferron 使用同一网络命名空间。客户端到 Cloudflare 仍使用 HTTPS。启动器使用固定隧道令牌，无法代替你修改 Cloudflare 后台已有的路由。
 
@@ -238,18 +205,16 @@ Ferron 2 的 `listen_ip` 作用于整个进程。双入口使用两个 Ferron �
 
 若需要生成 XHTTP 订阅，填入 `ARGO_DOMAIN` 即可，Ferron 不会为它申请证书。留空时双协议订阅仅包含 HY2，仅运行隧道时会移除旧的 `sub.txt`。手动配置客户端时仍使用公网隧道域名作为 SNI 和 Host。
 
-Ferron 统一申请和续期证书。Rust 启动器校验域名、有效期和私钥后，将完整证书对原子切换到 `.tmp/hy2-tls/`。
-首次签发期间每 5 秒检查一次，证书就绪后启动 sing-box。XHTTP 可独立运行。
-之后每分钟检查，证书变化时先执行 `.tmp/sb check`，通过后只向 sing-box 发送 `SIGHUP`。重载时现有 HY2 连接可能需要重连。
+Ferron 负责证书签发和续期，证书与私钥保存在 `.tmp/ferron-tls/`。sing-box 直接读取这两个文件。Node.js 启动时校验证书域名、有效期及私钥。s6 下的 `run` 等待证书和私钥文件就绪，再执行 sing-box 配置检查。首次签发等待期间，XHTTP 可独立运行。
 
 ## Linux 运行环境
 
 sing-box 下载官方 `linux-amd64-musl` 或 `linux-arm64-musl` 包。Xray 和 cloudflared 使用对应架构的官方静态程序，Ferron 固定使用经过联测的官方 2.8.1 Linux musl 版。
 启动器在执行前检查 ELF 架构和动态加载器。若某个程序需要动态 musl 加载器，系统必须提供对应架构的 musl 运行库。已有 glibc 版本会触发重新下载，无法获取兼容版本时停止启动。
 
-联网安装时检查所需的 sing-box 和 Xray 正式版，更新失败时复用兼容的本地版本。首次安装遇到网络超时、连接中断或 HTTP 5xx 时，间隔 2 秒重试一次。cloudflared 在本地缺失或不可用时下载，Ferron 锁定为 2.8.1。下载时校验 SHA-256，Ferron 使用内置摘要，其余使用 GitHub 发布元数据中的摘要。复用已有程序时只检查运行格式和版本，务必限制目录写权限。
+每次联网启动时检查所需的 sing-box 和 Xray 正式版。下载时每隔约 15 秒显示进度，网络中断时自动重试一次。更新失败时复用兼容的本地版本。cloudflared 在本地缺失或不可用时下载，Ferron 锁定为 2.8.1。下载时校验 SHA-256，Ferron 使用内置摘要，其余使用 GitHub 发布元数据中的摘要。复用已有程序时只检查运行格式和版本，务必限制目录写权限。
 
-下载和解压使用 32 KiB 复制缓冲区，压缩包暂存在 `.tmp/` 所在文件系统。启动器只提取目标文件，校验版本后原子替换。下载文件和解压出的程序分别限制为 100 MiB。若更新时需同时保留旧版，请为临时文件额外预留至少 200 MiB 的磁盘空间。解压过程无需外部 tar 或 unzip。启动器用目录锁防止同一目录重复运行，受管子进程异常退出后约 3 秒重启。
+下载的压缩包在内存中解压，只安装目标程序。下载和解压后的文件分别限制为 100 MiB。sing-box 解压使用系统 tar 和 gzip。程序通过版本检查后才会替换本地文件。
 
 | 程序 | 本地可执行文件 |
 | --- | --- |
@@ -261,25 +226,3 @@ sing-box 下载官方 `linux-amd64-musl` 或 `linux-arm64-musl` 包。Xray 和 c
 首次升级时，启动器自动将已启用程序的旧文件改为短文件名。若新旧文件同时存在，优先使用短文件名并保留旧文件。
 
 请持久化证书存储，勿公开 `.tmp/` 或 `sub.txt`。订阅采用 Base64 编码，任何能读取它的人都能获得连接凭据。
-
-## 从源码构建
-
-在有足够内存的 Linux 构建机上安装 Rust、对应的 musl 目标、C 编译工具链和 GNU tar。下列示例适用于 x86_64 构建机。证书测试需要 OpenSSL 命令行工具。构建脚本会同时更新 `prebuilt/` 和 `dist/`。
-
-```sh
-rustup target add x86_64-unknown-linux-musl
-cargo test --locked --target x86_64-unknown-linux-musl
-./build.sh amd64
-node --test tests/setup.test.js
-(cd dist && sha256sum -c SHA256SUMS)
-```
-
-在 ARM64 构建机上使用 `aarch64-unknown-linux-musl` 和 `./build.sh arm64`。在 x86_64 上交叉编译两个架构时，可使用 Clang、LLVM ar 和 rust-lld。以下示例中的 `llvm-ar` 可按本地安装的名称调整。
-
-```sh
-rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
-export CC_aarch64_unknown_linux_musl=clang
-export AR_aarch64_unknown_linux_musl=llvm-ar
-export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
-./build.sh amd64 arm64
-```

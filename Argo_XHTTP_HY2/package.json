@@ -7,7 +7,7 @@
   "type": "commonjs",
   "scripts": {
     "start": "node index.js",
-    "test": "node --test tests/setup.test.js"
+    "test": "node --test config.test.js"
   },
   "engines": {
     "node": ">=18"
